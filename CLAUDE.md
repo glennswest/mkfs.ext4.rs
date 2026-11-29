@@ -6,7 +6,8 @@ output by a comparison tool, with the e2fsprogs source consulted at the
 specific points where the two differ.
 
 - **Crate:** `mkfs-ext4` (lib `mkfs_ext4`)
-- **Version:** 5.1.0 — see `Cargo.toml` (single version location). Tag
+- **Version:** 5.1.1 — see `Cargo.toml` (single version location). Tag
+  `v5.1.1` carries the #43–#48 and #55 fixes (2026-11-29). Tag
   `v5.1.0` is the #41 / #42 review fixes (2026-11-21), `v5.0.0` the #40 MMP lease fix (2026-11-20), `v4.1.3` the #33 fix, `v4.1.2` the #25 fix (both 2026-11-07); `v4.1.1`
   is on 14d5af8 (#20).
 - **License:** MIT OR Apache-2.0
@@ -56,11 +57,14 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
-- [ ] Issue #55 (P1): make the Linux CLI hold an exclusive block-device open
+- [x] Issue #55 (P1): make the Linux CLI hold an exclusive block-device open
       through formatting and repairing checks, refuse a mounted or busy target
       before any write, and verify mounted/unmounted loop paths plus inaccessible
-      targets in the disposable kernel VM. Update CLI docs and changelog, then
-      run one build and one VM test round for the complete change.
+      targets in the disposable kernel VM. `cf956c1` passed sc-build job
+      `f3e04277e6` (235 library tests and all other suites, all-target check)
+      and image boot `00ba926a9b` on nanatest1: mounted loop target refused
+      unchanged in every writing mode, unmounted mkfs and fsck accepted,
+      missing target refused, and all twelve existing kernel cases passed.
 
 - [x] Work the specification, with the e2fsprogs source (`ext2_fs.h`,
       `mke2fs.c`, `initialize.c`, `alloc_tables.c`, `csum.c`, `mkjournal.c`,

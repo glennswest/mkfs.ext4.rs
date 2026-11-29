@@ -3,6 +3,10 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+## [v5.1.1] — 2026-11-29
+
+Patch release of the verified fixes for #43–#48 and #55.
+
 ### Added
 - **feat(device):** `device::Prefix<D>` (re-exported at the crate root): the
   first `size` bytes of a device as a device of its own, refused when the
