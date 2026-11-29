@@ -72,6 +72,9 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   (the device already reads back as zeros, so the inode tables and journal
   body are not written), `--mkfs-time` for reproducible images,
   `--mmp-update-interval` (implies `-O mmp`), `-n` dry run and `-q` quiet.
+  On Linux, a real format holds an exclusive open of a block target; a mounted
+  or otherwise claimed block device is refused before any write. A missing or
+  inaccessible target is refused as well. `-n` only reads the target.
 - `fsck-ext4 [-n|-y|-p|-a] [-f] [-v] [-t] [-C fd] DEVICE`: `-n` (the
   default) reports and changes nothing, and `-y` repairs. `-p` (or `-a`)
   preens, as `fsck -A` and `systemd-fsck` run it at boot: it repairs without
@@ -103,6 +106,11 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   repairing check records itself the way `e2fsck` does (`s_state`,
   `s_lastcheck`, `s_mnt_count`). `-t` prints the time taken. `-C fd` is
   accepted and ignored: this checker reports no progress.
+
+  On Linux, `-y` and `-p`/`-a` hold an exclusive open of a block target for
+  the full check. A mounted or otherwise claimed block device is refused
+  before journal replay or any repair write. Read-only checks keep their
+  normal open behavior.
 
   Exit codes follow `e2fsck`: 0 clean, 1 errors corrected, 4 errors left
   uncorrected, 8 operational error, or more than one of `-p`/`-a`, `-n` and

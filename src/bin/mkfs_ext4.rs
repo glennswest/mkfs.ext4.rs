@@ -192,7 +192,15 @@ async fn main() -> anyhow::Result<()> {
 
     // Open before sizing: a block device reports its size, and a caller asking
     // for a block count wants a filesystem that large inside it.
-    let device = FileDevice::open(&args.device).await.map_err(|e| {
+    #[cfg(target_os = "linux")]
+    let opened = if args.dry_run {
+        FileDevice::open(&args.device).await
+    } else {
+        FileDevice::open_exclusive(&args.device).await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = FileDevice::open(&args.device).await;
+    let device = opened.map_err(|e| {
         anyhow::anyhow!("cannot open {}: {e}", args.device)
     })?;
 

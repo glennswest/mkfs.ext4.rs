@@ -148,7 +148,15 @@ async fn run(args: &Args) -> i32 {
         return EXIT_ERROR;
     }
 
-    let device = match FileDevice::open(&args.device).await {
+    #[cfg(target_os = "linux")]
+    let opened = if args.yes || args.preen {
+        FileDevice::open_exclusive(&args.device).await
+    } else {
+        FileDevice::open(&args.device).await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = FileDevice::open(&args.device).await;
+    let device = match opened {
         Ok(d) => d,
         Err(e) => {
             eprintln!("fsck.ext4: cannot open {}: {e}", args.device);

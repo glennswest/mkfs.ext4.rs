@@ -118,6 +118,41 @@ impl FileDevice {
         })
     }
 
+    /// Open for a CLI operation that may write a Linux block device.
+    ///
+    /// `O_EXCL` makes the kernel refuse a block device that is mounted or
+    /// otherwise claimed. The open file holds that claim until the operation
+    /// ends; checking `/proc/mounts` first would leave a race before writing.
+    /// Regular image files still open normally with this flag.
+    #[cfg(target_os = "linux")]
+    pub async fn open_exclusive(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let file = tokio::task::spawn_blocking(move || {
+            use rustix::fs::{Mode, OFlags};
+
+            rustix::fs::open(&path, OFlags::RDWR | OFlags::EXCL, Mode::empty())
+                .map(std::fs::File::from)
+                .map_err(|e| {
+                    if e == rustix::io::Errno::BUSY {
+                        io::Error::other("block device is mounted or in use (exclusive open refused)")
+                    } else {
+                        io::Error::from_raw_os_error(e.raw_os_error())
+                    }
+                })
+        })
+        .await
+        .map_err(|e| Error::io(0, io::Error::other(e)))?
+        .map_err(|e| Error::io(0, e))?;
+
+        let size = device_size(&file)?;
+        let sector_size = detect_sector_size(&file);
+        Ok(Self {
+            file,
+            size,
+            sector_size,
+        })
+    }
+
     /// Create (or truncate) a file of exactly `size` bytes to format into.
     pub async fn create(path: impl AsRef<Path>, size: u64) -> Result<Self> {
         let path = path.as_ref().to_path_buf();

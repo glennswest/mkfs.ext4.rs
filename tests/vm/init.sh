@@ -65,6 +65,50 @@ exercise() { # image type name — mount rw, write, unmount, check, remount ro
     umount /mnt || fail "$name: umount after remount"
 }
 
+# #55: a mounted block target must be refused before either CLI writes. Use
+# one disposable loop device so the test exercises the kernel's block-device
+# claim, not a regular image file or a mount-table pathname comparison.
+mounted_target_guard() {
+    local img=/work/mount-guard.img loop mode
+    truncate -s 32M "$img" || fail "mount guard: truncate"
+    mkfs-ext4 -q --no-journal "$img" >/work/err 2>&1 || fail "mount guard: seed: $(cat /work/err)"
+    loop=$(losetup -f) || fail "mount guard: no free loop device"
+    losetup "$loop" "$img" || fail "mount guard: attach $loop"
+    mount -t ext4 "$loop" /mnt || fail "mount guard: mount $loop"
+    sync
+    cp "$img" /work/mount-guard-before.img || fail "mount guard: snapshot"
+    for mode in mkfs yes preen alias; do
+        case "$mode" in
+            mkfs) set -- mkfs-ext4 -q ;;
+            yes) set -- fsck-ext4 -y ;;
+            preen) set -- fsck-ext4 -p ;;
+            alias) set -- fsck-ext4 -a ;;
+        esac
+        "$@" "$loop" >/work/err 2>&1 && fail "mount guard: $mode accepted mounted $loop"
+        grep -q 'mounted or in use' /work/err || fail "mount guard: $mode error: $(cat /work/err)"
+        sync
+        cmp -s "$img" /work/mount-guard-before.img || fail "mount guard: $mode changed mounted filesystem"
+    done
+    umount /mnt || fail "mount guard: unmount"
+    fsck-ext4 -y "$loop" >/work/err 2>&1 || fail "mount guard: unmounted fsck: $(cat /work/err)"
+    mkfs-ext4 -q --no-journal "$loop" >/work/err 2>&1 || fail "mount guard: unmounted mkfs: $(cat /work/err)"
+    fsck-ext4 -fn "$loop" >/work/err 2>&1 || fail "mount guard: unmounted check: $(cat /work/err)"
+    losetup -d "$loop" || fail "mount guard: detach"
+    for mode in mkfs yes preen; do
+        case "$mode" in
+            mkfs) set -- mkfs-ext4 ;;
+            yes) set -- fsck-ext4 -y ;;
+            preen) set -- fsck-ext4 -p ;;
+        esac
+        "$@" /work/no-such-block-target >/work/err 2>&1 && fail "mount guard: $mode opened missing target"
+    done
+    [ ! -e /work/no-such-block-target ] || fail "mount guard: created missing target"
+    rm -f "$img" /work/mount-guard-before.img
+    say "mount guard: mounted block target refused unchanged; unmounted mkfs and repair accepted; missing target refused"
+}
+
+mounted_target_guard
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \

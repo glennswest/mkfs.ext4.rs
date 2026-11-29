@@ -11,6 +11,12 @@
   its device and touches nothing past it (#46).
 
 ### Fixed
+- **fix(cli):** on Linux, `mkfs-ext4` and repairing `fsck-ext4 -y/-p/-a`
+  hold an exclusive block-device open through the operation. The kernel
+  refuses mounted or otherwise claimed block targets before any write;
+  inaccessible targets remain refused. The disposable kernel VM checks
+  mounted refusal without filesystem changes and successful unmounted
+  formatting and repair (#55).
 - **fix(read):** the `no_std` `read::Ext4::read_dir` (and so `lookup` and
   `read_file`) walks each directory block with `dirent::parse_block`, the
   parser `Filesystem::read_dir` uses. A name longer than its own `rec_len`
