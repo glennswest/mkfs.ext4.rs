@@ -56,6 +56,12 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
+- [ ] Issue #55 (P1): make the Linux CLI hold an exclusive block-device open
+      through formatting and repairing checks, refuse a mounted or busy target
+      before any write, and verify mounted/unmounted loop paths plus inaccessible
+      targets in the disposable kernel VM. Update CLI docs and changelog, then
+      run one build and one VM test round for the complete change.
+
 - [x] Work the specification, with the e2fsprogs source (`ext2_fs.h`,
       `mke2fs.c`, `initialize.c`, `alloc_tables.c`, `csum.c`, `mkjournal.c`,
       `mke2fs.conf.in`) as the place to look up why a specific difference
