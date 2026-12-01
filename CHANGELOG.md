@@ -3,6 +3,11 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+### 2026-12-01
+- **docs:** Remove unverified e2fsprogs 1.47.4 behavior claims from the
+  October and November research notes; retain the upstream release-note link
+  and #28's reference-update context (#56, #57).
+
 ## [v5.1.1] — 2026-11-29
 
 Patch release of the verified fixes for #43–#48 and #55.

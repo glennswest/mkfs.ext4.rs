@@ -57,6 +57,11 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
+- [x] Issues #56 and #57 (P2): remove unverified e2fsprogs 1.47.4 behavior
+      claims from the 2026-10-13 and 2026-11-07 research notes. Keep the
+      upstream release-note link and #28's test-reference follow-up; neither
+      note records a 1.47.4 differential or VM run.
+
 - [x] Issue #55 (P1): make the Linux CLI hold an exclusive block-device open
       through formatting and repairing checks, refuse a mounted or busy target
       before any write, and verify mounted/unmounted loop paths plus inaccessible
