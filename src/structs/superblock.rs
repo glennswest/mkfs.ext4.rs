@@ -583,12 +583,6 @@ impl Superblock {
                 self.log_cluster_size
             ));
         }
-        if self.log_block_size > self.log_cluster_size {
-            return bad(format!(
-                "cluster size shift {} is below the block size shift {}",
-                self.log_cluster_size, self.log_block_size
-            ));
-        }
         if self.log_groups_per_flex > 31 {
             return bad(format!(
                 "flex group shift {} is past 31",
@@ -612,6 +606,14 @@ impl Superblock {
         }
         // Clusters are blocks without bigalloc, and with it a group holds
         // exactly its clusters' blocks (`ext2fs_open2`).
+        // Not asked of a bare superblock above: stormblock's stamps one with
+        // s_log_cluster_size 0 and a 4 KiB block (#84).
+        if self.log_block_size > self.log_cluster_size {
+            return bad(format!(
+                "cluster size shift {} is below the block size shift {}",
+                self.log_cluster_size, self.log_block_size
+            ));
+        }
         let bigalloc = self.feature_ro_compat.contains(RoCompatFeatures::BIGALLOC);
         if !bigalloc && self.log_cluster_size != self.log_block_size {
             return bad(format!(
