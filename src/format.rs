@@ -607,8 +607,18 @@ pub fn default_orphan_file_blocks(
         }
     };
     let mask = cluster_ratio - 1;
-    ((blks + mask) & !mask) as u32
+    let blks = (blks + mask) & !mask;
+    match release {
+        E2fsprogs::V1_47_3 => blks as u32,
+        // 1.47.4's `ext2fs_create_orphan_file` caps the file at
+        // `EXT4_MAX_ORPHAN_FILE_SIZE` (8 MiB), after the rounding: with
+        // clusters over 8 MiB it is less than one cluster.
+        _ => blks.min(MAX_ORPHAN_FILE_BYTES / block_size as u64) as u32,
+    }
 }
+
+/// `EXT4_MAX_ORPHAN_FILE_SIZE` (1.47.4).
+const MAX_ORPHAN_FILE_BYTES: u64 = 8 << 20;
 
 /// Inode slots one orphan block can track.
 fn inodes_per_orphan_block(block_size: u32) -> usize {
@@ -824,7 +834,9 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
 
     // lost+found is grown to 16 KiB, but never past the 12 direct block
     // pointers a classic inode has. `create_lost_and_found()` in mke2fs.c.
-    let lost_found_blocks = (16 * 1024u32).div_ceil(geom.block_size).clamp(1, 12);
+    // mke2fs `create_lost_and_found`: grown a block at a time until it is
+    // 16 KiB *and* at least two blocks, at most 12 (the direct blocks).
+    let lost_found_blocks = (16 * 1024u32).div_ceil(geom.block_size).clamp(2, 12);
     let lost_found_start = alloc.alloc(first_data, lost_found_blocks as u64)?;
 
     // `ext2fs_create_resize_inode`'s goal for the double indirect block:
@@ -1231,7 +1243,22 @@ fn build_group(plan: &Plan, group: u32) -> Result<GroupState> {
         // Never on the last group: its bitmap carries padding bits for the
         // blocks past the end of the filesystem, so it cannot be reconstructed
         // from the geometry alone.
-        if used_blocks == 0 && layout.group != g.group_count - 1 {
+        // `ext2fs_initialize` sets it on a group with no superblock or
+        // descriptor copy; `ext2fs_allocate_group_table` clears it only
+        // where flex_bg puts another group's tables, and each later
+        // allocation (root, journal, ...) where it lands. Without flex_bg a
+        // group's own bitmaps and table leave it set: the kernel and e2fsck
+        // rebuild them from the geometry.
+        let uninit = if g.log_groups_per_flex == 0 {
+            g.super_overhead(layout.group) == 0
+                && !plan.runs.iter().any(|r| {
+                    r.start < layout.first_block + group_blocks
+                        && r.start + r.len > layout.first_block
+                })
+        } else {
+            used_blocks == 0
+        };
+        if uninit && layout.group != g.group_count - 1 {
             flags |= bg_flags::BLOCK_UNINIT;
         }
     }
@@ -2293,6 +2320,8 @@ mod tests {
             (786_432, 4096, 256, 256, 256),
             (2 * k * k, 4096, 16, 512, 16),
             (100_000, 4096, 64, 64, 64),
+            // 64 MiB clusters: rounded to one cluster, then 1.47.4 caps it.
+            (4 * k * k, 4096, 16_384, 16_384, 2048),
         ] {
             assert_eq!(default_orphan_file_blocks(blocks, bs, ratio, V1_47_3), old, "{blocks}@{bs}/{ratio}");
             assert_eq!(default_orphan_file_blocks(blocks, bs, ratio, V1_47_4), new, "{blocks}@{bs}/{ratio}");
@@ -2429,6 +2458,31 @@ mod tests {
                 .unwrap();
             assert!(report.is_clean(), "{name}: {:?}", report.problems);
         }
+    }
+
+    /// Without flex_bg a group keeps BLOCK_UNINIT when it has no superblock
+    /// or descriptor copy and nothing was allocated in it: its own bitmaps
+    /// and table do not clear it (`ext2fs_initialize`, audit batch 1). Group
+    /// 2 of a 64 MiB 1 KiB-block filesystem has no backup (sparse_super).
+    #[tokio::test]
+    async fn without_flex_bg_a_group_with_only_its_tables_is_block_uninit() {
+        let dev = MemDevice::new(64 * MIB);
+        let params = fixed_params(Profile::Ext4).no_journal().block_size(1024).features("^flex_bg");
+        format(&dev, &params).await.unwrap();
+        let fs = crate::fs::Filesystem::open(&dev).await.unwrap();
+        let sb = fs.superblock().clone();
+        assert!(sb.group_count() > 3);
+        let d2 = fs.group_descs()[2];
+        assert_ne!(d2.flags & bg_flags::BLOCK_UNINIT, 0, "group 2: {:#x}", d2.flags);
+        assert_eq!(d2.block_bitmap_csum, 0, "an uninit group's bitmap is not written");
+        // Group 1 carries a backup, group 0 the root: neither.
+        assert_eq!(fs.group_descs()[1].flags & bg_flags::BLOCK_UNINIT, 0);
+        assert_eq!(fs.group_descs()[0].flags & bg_flags::BLOCK_UNINIT, 0);
+        drop(fs);
+        let report = crate::fsck::check(&dev, &crate::fsck::FsckOptions::check_only().force(true))
+            .await
+            .unwrap();
+        assert!(report.is_clean(), "{:?}", report.problems);
     }
 
     /// Many filesystems at once is the case the async surface exists for.

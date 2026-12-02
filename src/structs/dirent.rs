@@ -51,13 +51,37 @@ pub fn rec_len(name_len: usize) -> usize {
     (name_len + ENTRY_HEADER_LEN + DIR_PAD - 1) & !(DIR_PAD - 1)
 }
 
+/// `ext2fs_get_rec_len`: a `rec_len` as stored to its length in bytes. A
+/// 64 KiB block's whole-block entry cannot be held in 16 bits, so it is
+/// stored as `EXT4_MAX_REC_LEN` (65535) or 0; `avail` is the bytes from the
+/// entry to the end of its block, which only a block of 64 KiB can make
+/// 65536. Below that it is the stored value unchanged.
+pub fn rec_len_from_disk(raw: u16, avail: usize) -> usize {
+    if avail >= 65536 && (raw == 65535 || raw == 0) {
+        65536
+    } else {
+        raw as usize
+    }
+}
+
+/// `ext2fs_set_rec_len`, for blocks up to 64 KiB: a whole 64 KiB block's
+/// length stored as `EXT4_MAX_REC_LEN` (65535).
+pub fn rec_len_to_disk(len: usize) -> u16 {
+    if len >= 65536 {
+        65535
+    } else {
+        len as u16
+    }
+}
+
 /// One directory entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     /// Inode this name refers to. Zero marks the entry unused.
     pub inode: u32,
-    /// Distance in bytes to the next entry in the block.
-    pub rec_len: u16,
+    /// Distance in bytes to the next entry in the block: up to 65536, a
+    /// whole 64 KiB block ([`rec_len_from_disk`]).
+    pub rec_len: u32,
     /// File type, or [`file_type::UNKNOWN`] without the `filetype` feature.
     pub file_type: u8,
     /// The name. Not NUL-terminated on disk.
@@ -75,7 +99,7 @@ impl DirEntry {
         }
         Ok(Self {
             inode,
-            rec_len: rec_len(name.len()) as u16,
+            rec_len: rec_len(name.len()) as u32,
             file_type,
             name: name.to_vec(),
         })
@@ -86,7 +110,7 @@ impl DirEntry {
         if buf.len() < ENTRY_HEADER_LEN {
             return Err(Error::corrupt("dir entry", "truncated header"));
         }
-        let rec_len = get_u16(buf, 4);
+        let rec_len = rec_len_from_disk(get_u16(buf, 4), buf.len()) as u32;
         let name_len = get_u8(buf, 6) as usize;
         let file_type = get_u8(buf, 7);
 
@@ -114,7 +138,7 @@ impl DirEntry {
     /// Encode into `buf`, which must hold at least `rec_len` bytes.
     pub fn encode_into(&self, buf: &mut [u8]) {
         put_u32(buf, 0, self.inode);
-        put_u16(buf, 4, self.rec_len);
+        put_u16(buf, 4, rec_len_to_disk(self.rec_len as usize));
         put_u8(buf, 6, self.name.len() as u8);
         put_u8(buf, 7, self.file_type);
         buf[ENTRY_HEADER_LEN..ENTRY_HEADER_LEN + self.name.len()].copy_from_slice(&self.name);
@@ -174,9 +198,9 @@ pub fn build_block(entries: &[DirEntry], block_size: usize, with_tail: bool) -> 
         let mut entry = entry.clone();
         entry.rec_len = if i == entries.len() - 1 {
             // The last entry owns the rest of the usable block.
-            (limit - at) as u16
+            (limit - at) as u32
         } else {
-            rec_len(entry.name.len()) as u16
+            rec_len(entry.name.len()) as u32
         };
         entry.encode_into(&mut block[at..]);
         at += entry.rec_len as usize;
@@ -213,7 +237,7 @@ pub fn block_csum(block: &[u8]) -> Option<u32> {
     let at = block.len().checked_sub(TAIL_LEN)?;
     let mut off = 0usize;
     while off < at {
-        let rec_len = get_u16(block, off + 4) as usize;
+        let rec_len = rec_len_from_disk(get_u16(block, off + 4), block.len() - off);
         if rec_len < 8 || rec_len % 4 != 0 {
             return None;
         }
@@ -316,5 +340,29 @@ mod tests {
             .map(|i| DirEntry::new(i + 12, &[b'x'; 200], file_type::REG_FILE).unwrap())
             .collect();
         assert!(build_block(&many, 4096, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rec_len_tests {
+    use super::*;
+
+    /// A 64 KiB block's single entry: 65536 bytes, stored as 65535 and read
+    /// back from 65535 or 0, as `ext2fs_{set,get}_rec_len` (audit, batch 1).
+    #[test]
+    fn a_whole_64k_block_entry_round_trips() {
+        let entries = [DirEntry::new(0, b"", 0).unwrap()];
+        let block = build_block(&entries, 65536, false).unwrap();
+        assert_eq!(get_u16(&block, 4), 65535);
+        let parsed = parse_block(&block).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].rec_len, 65536);
+        let mut zero = block.clone();
+        put_u16(&mut zero, 4, 0);
+        assert_eq!(parse_block(&zero).unwrap()[0].rec_len, 65536);
+        // Below 64 KiB a 0 is still corruption.
+        let mut small = build_block(&entries, 4096, false).unwrap();
+        put_u16(&mut small, 4, 0);
+        assert!(parse_block(&small).is_err());
     }
 }

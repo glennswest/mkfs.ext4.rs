@@ -68,7 +68,7 @@ bitflags! {
         const DIRDATA = 0x1000;
         /// `metadata_csum_seed`
         const CSUM_SEED = 0x2000;
-        /// `largedir`
+        /// `large_dir`
         const LARGEDIR = 0x4000;
         /// `inline_data`
         const INLINE_DATA = 0x8000;
@@ -155,7 +155,7 @@ pub const FEATURES: &[Feature] = &[
     f(FeatureSet::Compat, 0x0010, "resize_inode"),
     f(FeatureSet::Compat, 0x0020, "dir_index"),
     f(FeatureSet::Compat, 0x0040, "lazy_bg"),
-    f(FeatureSet::Compat, 0x0100, "exclude_bitmap"),
+    f(FeatureSet::Compat, 0x0100, "snapshot_bitmap"),
     f(FeatureSet::Compat, 0x0200, "sparse_super2"),
     f(FeatureSet::Compat, 0x0400, "fast_commit"),
     f(FeatureSet::Compat, 0x0800, "stable_inodes"),
@@ -174,10 +174,11 @@ pub const FEATURES: &[Feature] = &[
     f(FeatureSet::Incompat, 0x0400, "ea_inode"),
     f(FeatureSet::Incompat, 0x1000, "dirdata"),
     f(FeatureSet::Incompat, 0x2000, "metadata_csum_seed"),
-    f(FeatureSet::Incompat, 0x4000, "largedir"),
+    f(FeatureSet::Incompat, 0x4000, "large_dir"),
     f(FeatureSet::Incompat, 0x8000, "inline_data"),
     f(FeatureSet::Incompat, 0x10000, "encrypt"),
     f(FeatureSet::Incompat, 0x20000, "casefold"),
+    f(FeatureSet::Incompat, 0x20000, "fname_encoding"),
     // ro_compat
     f(FeatureSet::RoCompat, 0x0001, "sparse_super"),
     f(FeatureSet::RoCompat, 0x0002, "large_file"),
@@ -186,7 +187,6 @@ pub const FEATURES: &[Feature] = &[
     f(FeatureSet::RoCompat, 0x0010, "uninit_groups"),
     f(FeatureSet::RoCompat, 0x0020, "dir_nlink"),
     f(FeatureSet::RoCompat, 0x0040, "extra_isize"),
-    f(FeatureSet::RoCompat, 0x0080, "snapshot"),
     f(FeatureSet::RoCompat, 0x0100, "quota"),
     f(FeatureSet::RoCompat, 0x0200, "bigalloc"),
     f(FeatureSet::RoCompat, 0x0400, "metadata_csum"),
@@ -202,9 +202,26 @@ const fn f(set: FeatureSet, bit: u32, name: &'static str) -> Feature {
     Feature { set, bit, name }
 }
 
-/// Resolve a `mke2fs` feature name.
+/// Resolve a `mke2fs` feature name, as `e2p_string2feature`: any case, and
+/// `FEATURE_C<n>` / `FEATURE_I<n>` / `FEATURE_R<n>` for bit `n` of a mask.
 pub fn lookup(name: &str) -> Option<Feature> {
-    FEATURES.iter().copied().find(|feat| feat.name == name)
+    if let Some(feat) = FEATURES.iter().copied().find(|feat| feat.name.eq_ignore_ascii_case(name)) {
+        return Some(feat);
+    }
+    let rest = name.get(..8).filter(|p| p.eq_ignore_ascii_case("FEATURE_")).map(|_| &name[8..])?;
+    let mut chars = rest.chars();
+    let set = match chars.next()?.to_ascii_lowercase() {
+        'c' => FeatureSet::Compat,
+        'i' => FeatureSet::Incompat,
+        'r' => FeatureSet::RoCompat,
+        _ => return None,
+    };
+    let digits = chars.as_str();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = digits.parse().ok().filter(|&n| n <= 31)?;
+    Some(Feature { set, bit: 1 << n, name: "" })
 }
 
 /// The three feature masks together.
@@ -219,20 +236,26 @@ pub struct FeatureMasks {
 }
 
 impl FeatureMasks {
-    /// Apply a `mke2fs -O`-style list: `feature`, `^feature` to clear, `none`
-    /// to clear everything.
+    /// Apply a `mke2fs -O`-style list, as `e2p_edit_feature2` reads one:
+    /// words split at commas and blanks, `feature` or `+feature` to set,
+    /// `^feature` or `-feature` to clear, `none` or `clear` (any case) to
+    /// clear everything.
     ///
     /// Unknown names are an error rather than a silent no-op — a typo in a
     /// feature list otherwise produces a filesystem that silently lacks it.
     pub fn apply(&mut self, spec: &str) -> Result<(), String> {
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            if token.eq_ignore_ascii_case("none") {
+        for token in spec
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+        {
+            if token.eq_ignore_ascii_case("none") || token.eq_ignore_ascii_case("clear") {
                 *self = Self::default();
                 continue;
             }
-            let (clear, name) = match token.strip_prefix('^') {
-                Some(rest) => (true, rest),
-                None => (false, token),
+            let (clear, name) = match token.as_bytes()[0] {
+                b'^' | b'-' => (true, &token[1..]),
+                b'+' => (false, &token[1..]),
+                _ => (false, token),
             };
             let feat = lookup(name).ok_or_else(|| format!("unknown feature '{name}'"))?;
             self.set_bit(feat, !clear);
@@ -287,6 +310,23 @@ impl FeatureMasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `e2p_edit_feature2`'s syntax (audit, batch 1).
+    #[test]
+    fn feature_lists_are_read_as_e2p_reads_them() {
+        let mut m = FeatureMasks::default();
+        m.apply(" +Has_Journal  extents,-extents, large_dir FEATURE_C1 fname_encoding").unwrap();
+        assert!(m.compat.contains(CompatFeatures::HAS_JOURNAL));
+        assert!(!m.incompat.contains(IncompatFeatures::EXTENTS));
+        assert!(m.incompat.contains(IncompatFeatures::LARGEDIR));
+        assert!(m.compat.contains(CompatFeatures::IMAGIC_INODES));
+        assert!(m.incompat.contains(IncompatFeatures::CASEFOLD));
+        m.apply("clear").unwrap();
+        assert_eq!(m, FeatureMasks::default());
+        assert!(m.apply("largedir").is_err());
+        assert!(m.apply("FEATURE_I32").is_err());
+        assert!(m.apply("FEATURE_X1").is_err());
+    }
 
     #[test]
     fn applies_and_clears_features() {

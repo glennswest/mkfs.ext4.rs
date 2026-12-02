@@ -299,7 +299,7 @@ pub fn build_root(
 
     // ".." — claims the whole rest of the block, hiding the index behind it.
     put_u32(&mut buf, 12, parent);
-    put_u16(&mut buf, 16, (block_size - 12) as u16);
+    put_u16(&mut buf, 16, dirent::rec_len_to_disk(block_size - 12));
     buf[18] = 2;
     buf[19] = ft;
     buf[20] = b'.';
@@ -325,7 +325,7 @@ pub fn build_root(
 pub fn build_node(block_size: usize, has_csum: bool) -> Vec<u8> {
     let mut buf = vec![0u8; block_size];
     put_u32(&mut buf, 0, 0);
-    put_u16(&mut buf, 4, block_size as u16);
+    put_u16(&mut buf, 4, dirent::rec_len_to_disk(block_size));
     put_u16(
         &mut buf,
         NODE_COUNT_OFFSET,
@@ -344,7 +344,7 @@ pub fn count_offset(block: &[u8], block_size: usize) -> Option<usize> {
     if block.len() < ROOT_COUNT_OFFSET + 4 {
         return None;
     }
-    let rec_len = get_u16(block, 4) as usize;
+    let rec_len = dirent::rec_len_from_disk(get_u16(block, 4), block.len());
     let name_len = block[6];
 
     if rec_len == block_size && name_len == 0 {

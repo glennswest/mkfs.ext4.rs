@@ -500,8 +500,15 @@ impl Params {
         if let Some(spec) = &self.feature_spec {
             m.apply(spec)?;
         }
-        if matches!(self.journal, JournalSize::None) {
-            m.compat.remove(CompatFeatures::HAS_JOURNAL);
+        match self.journal {
+            JournalSize::None => m.compat.remove(CompatFeatures::HAS_JOURNAL),
+            // mke2fs: `if (journal_size != 0) ext2fs_set_feature_journal`,
+            // after the profile and `-O`: a size asked for is a journal asked
+            // for, on an ext2 profile too.
+            JournalSize::Blocks(_) | JournalSize::Megabytes(_) => {
+                m.compat.insert(CompatFeatures::HAS_JOURNAL)
+            }
+            JournalSize::Default => {}
         }
         normalise(&mut m)?;
         Ok(m)
