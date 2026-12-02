@@ -728,10 +728,20 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
     let lost_found_blocks = (16 * 1024u32).div_ceil(geom.block_size).clamp(1, 12);
     let lost_found_start = alloc.alloc(first_data, lost_found_blocks as u64)?;
 
+    // `ext2fs_create_resize_inode`'s goal for the double indirect block:
+    // past where group 0's superblock, descriptors, reserved descriptors,
+    // two bitmaps and inode table would sit unpacked. Under packed flex_bg
+    // metadata that is inside it, and the first free block after it is the
+    // first free block of all; with a flex gap (#62, 4 MiB) it is not.
     let resize_dind = if geom.features.compat.contains(CompatFeatures::RESIZE_INODE)
         && geom.reserved_gdt_blocks > 0
     {
-        Some(alloc.alloc(first_data, 1)?)
+        let goal = first_data
+            + geom.desc_blocks as u64
+            + geom.reserved_gdt_blocks as u64
+            + 2
+            + geom.itable_blocks_per_group as u64;
+        Some(alloc.alloc(goal, 1)?)
     } else {
         None
     };
