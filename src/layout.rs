@@ -200,8 +200,15 @@ impl Geometry {
                 // One group's inode bitmap is a single block; more inodes than
                 // it has bits cannot be addressed. mke2fs shrinks the group
                 // and tries again rather than failing.
+                //
+                // The block count goes back to the device's, as
+                // `ext2fs_initialize` resets it from `param` here: a count
+                // trimmed for the old group size's short last group would
+                // trim every smaller group the same way, and the retry would
+                // never fit (#29, 129 MiB at 4 KiB sectors).
                 if blocks_per_group >= 256 {
                     blocks_per_group -= 8;
+                    blocks_count = size_bytes / block_size as u64;
                     continue;
                 }
                 return Err(Error::invalid(
@@ -1298,6 +1305,41 @@ mod tests {
         assert_eq!(g.inodes_count, 65536);
         let g = Geometry::compute(1024 * MIB, &base.clone().inode_ratio(65536 * 1024)).unwrap();
         assert_eq!(g.inodes_count, 128);
+    }
+
+    #[test]
+    fn a_four_kilobyte_sector_device_just_past_a_group_fits_as_mke2fs_fits_it() {
+        // #29: the inode retry kept the block count trimmed for the old
+        // group size, so 129 MiB at 4 KiB sectors was refused. Counts from
+        // `mke2fs -n -t ext4 -b 4096` 1.47.3 on files of each size.
+        let params = Params::new(Profile::Ext4).sector_size(4096);
+        for (mib, blocks, inodes) in [
+            (64u64, 16384u64, 16384u32),
+            (128, 32768, 32768),
+            (129, 33024, 33024),
+            (130, 33280, 33280),
+            (131, 33536, 33536),
+            (132, 33792, 33792),
+            (257, 65792, 65808),
+            (258, 66048, 66048),
+            (261, 66816, 66816),
+            (385, 98560, 98560),
+            (386, 98816, 98816),
+            (390, 99840, 99840),
+            (513, 131072, 32832),
+            (700, 179200, 44832),
+            (1024, 262144, 262144 / 4),
+        ] {
+            let g = Geometry::compute(mib * MIB, &params)
+                .unwrap_or_else(|e| panic!("{mib} MiB refused: {e}"));
+            assert_eq!(g.block_size, 4096, "{mib} MiB");
+            assert_eq!((g.blocks_count, g.inodes_count), (blocks, inodes), "{mib} MiB");
+        }
+        for mib in 64..=1024u64 {
+            let g = Geometry::compute(mib * MIB, &params)
+                .unwrap_or_else(|e| panic!("{mib} MiB refused: {e}"));
+            assert!(g.blocks_count <= mib * MIB / 4096, "{mib} MiB");
+        }
     }
 
     #[test]
