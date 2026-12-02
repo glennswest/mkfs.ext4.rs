@@ -56,6 +56,12 @@ pub struct Geometry {
     pub first_data_block: u32,
     /// Blocks per group.
     pub blocks_per_group: u32,
+    /// `s_log_cluster_size`: the log of the cluster size over 1024. Equal to
+    /// `log_block_size` unless `bigalloc` is set.
+    pub log_cluster_size: u32,
+    /// `s_clusters_per_group`: bits in a block bitmap. Equal to
+    /// `blocks_per_group` unless `bigalloc` is set.
+    pub clusters_per_group: u32,
     /// Blocks reserved for root.
     pub r_blocks_count: u64,
     /// Total inodes.
@@ -115,6 +121,33 @@ impl Geometry {
         validate_block_size(block_size)?;
         let log_block_size = block_size.trailing_zeros() - 10;
 
+        // `bigalloc` (#12): the block bitmap counts clusters of 2^n blocks.
+        // `mke2fs -C` / `mke2fs.conf`'s `cluster_size`, 16 blocks when absent.
+        let bigalloc = features.ro_compat.contains(RoCompatFeatures::BIGALLOC);
+        let log_cluster_size = match (bigalloc, params.cluster_size) {
+            (false, None) => log_block_size,
+            (false, Some(_)) => {
+                return Err(Error::invalid(
+                    "specifying a cluster size requires the bigalloc feature",
+                ))
+            }
+            (true, cluster) => {
+                let cluster = cluster.unwrap_or(block_size * 16);
+                validate_cluster_size(cluster, block_size)?;
+                cluster.trailing_zeros() - 10
+            }
+        };
+        let cluster_bits = log_cluster_size - log_block_size;
+        if bigalloc && block_size == 1024 {
+            // `s_first_data_block` is 0 there while the superblock stays at
+            // block 1, a case `ext2fs_super_and_bgd_loc2` special-cases and
+            // nothing in this crate's readers does. Refused, not mis-made.
+            return Err(Error::invalid(
+                "bigalloc with 1024-byte blocks is not supported; use a block size of \
+                 2048 or more",
+            ));
+        }
+
         let inode_size = params.inode_size.unwrap_or(256);
         validate_inode_size(inode_size, block_size)?;
 
@@ -142,9 +175,11 @@ impl Geometry {
         let requested_inodes = match params.inodes_count {
             Some(n) => n.max(superblock::GOOD_OLD_FIRST_INO + 1),
             None => {
+                // `mke2fs`: a profile's ratio is raised to the cluster size
+                // under bigalloc (an explicit `-i` is not).
                 let ratio = match params.inode_ratio {
                     Some(r) => validate_inode_ratio(r)?,
-                    None => class.inode_ratio(),
+                    None => class.inode_ratio().max(1024 << log_cluster_size),
                 } as u64;
                 let n = ((blocks_count * block_size as u64) / ratio).max(16);
                 match u32::try_from(n) {
@@ -167,11 +202,51 @@ impl Geometry {
         // overran the bitmap). 0 is no request at all, as `mke2fs -g 0` and
         // `ext2fs_initialize`'s `set_field` both read it. Then the cap at
         // `EXT2_MAX_BLOCKS_PER_GROUP`, which only 64 KiB blocks reach.
-        let blocks_per_group = match params.blocks_per_group {
-            None | Some(0) => block_size * 8,
-            Some(n) => validate_blocks_per_group(n, block_size)?,
+        //
+        // Under bigalloc `-g` counts clusters (`mke2fs` moves it to
+        // `s_clusters_per_group`), the default is a bitmap block's bits but
+        // one byte short from 128 MiB clusters on, and the blocks per group
+        // it implies must stay below 2^32 (`ext2fs_initialize`).
+        let mut blocks_per_group = if bigalloc {
+            let cpg = match params.blocks_per_group {
+                Some(n) if n != 0 => validate_blocks_per_group(n, block_size)?,
+                _ if log_cluster_size + 15 < 32 => block_size * 8,
+                _ => (block_size - 1) * 8,
+            }
+            .min(max_blocks_per_group());
+            u32::try_from((cpg as u64) << cluster_bits).map_err(|_| {
+                Error::invalid(format!(
+                    "{cpg} clusters of {} bytes make a block group past 2^32 blocks",
+                    1024u64 << log_cluster_size
+                ))
+            })?
+        } else {
+            match params.blocks_per_group {
+                None | Some(0) => block_size * 8,
+                Some(n) => validate_blocks_per_group(n, block_size)?,
+            }
+            .min(max_blocks_per_group())
         };
-        let mut blocks_per_group = blocks_per_group.min(max_blocks_per_group());
+
+        // The block count is a whole number of clusters (`ext2fs_initialize`
+        // masks it); the inode count above was asked of the device's, as
+        // `mke2fs` asks it.
+        let device_blocks = blocks_count;
+        let cluster_mask = (1u64 << cluster_bits) - 1;
+        blocks_count &= !cluster_mask;
+
+        // `mke2fs` reserves the percentage of the device's blocks
+        // (`fs_param`), and `ext2fs_initialize` copies that count once,
+        // before its `retry:` label. Only trimming a short last group
+        // rescales it, by the ratio of the two counts, and the inode retry
+        // that resets the block count does not reset it: 129 MiB at 4 KiB
+        // blocks reserves 1596 blocks of 33024, not 5 % of them. A cast to an
+        // integer truncates toward zero, as the assignment to a `blk64_t`
+        // does (`f64::floor` is `std`).
+        let device_reserved =
+            ((device_blocks as f64) * params.reserved_percent / 100.0) as u64;
+        let reserved_ratio = 100.0 * device_reserved as f64 / device_blocks as f64;
+        let mut r_blocks_count = device_reserved;
 
         let desc_size = if features.incompat.contains(IncompatFeatures::SIXTY_FOUR_BIT) {
             MIN_DESC_SIZE_64BIT
@@ -206,9 +281,10 @@ impl Geometry {
                 // trimmed for the old group size's short last group would
                 // trim every smaller group the same way, and the retry would
                 // never fit (#29, 129 MiB at 4 KiB sectors).
-                if blocks_per_group >= 256 {
+                // Under bigalloc `mke2fs` does not retry: too many inodes.
+                if !bigalloc && blocks_per_group >= 256 {
                     blocks_per_group -= 8;
-                    blocks_count = size_bytes / block_size as u64;
+                    blocks_count = device_blocks;
                     continue;
                 }
                 return Err(Error::invalid(
@@ -271,6 +347,7 @@ impl Geometry {
             }
             if rem != 0 && rem < overhead_last + 50 {
                 blocks_count -= rem as u64;
+                r_blocks_count = (reserved_ratio * blocks_count as f64 / 100.0) as u64;
                 continue;
             }
 
@@ -365,11 +442,6 @@ impl Geometry {
             crate::params::normalise(&mut features).map_err(Error::IncompatibleFeatures)?;
         }
 
-        let r_blocks_count =
-            // `f64::floor` is `std`; casting to an integer truncates toward
-            // zero, which is the same thing for a non-negative value and is
-            // what `mke2fs` computes anyway.
-            ((blocks_count as f64) * params.reserved_percent / 100.0) as u64;
         if r_blocks_count >= blocks_count {
             return Err(Error::invalid(
                 "reserved blocks would be the whole filesystem",
@@ -395,6 +467,8 @@ impl Geometry {
             blocks_count,
             first_data_block,
             blocks_per_group,
+            log_cluster_size,
+            clusters_per_group: blocks_per_group >> cluster_bits,
             r_blocks_count,
             inodes_count,
             inodes_per_group,
@@ -519,6 +593,61 @@ impl Geometry {
     /// Groups per flex group.
     pub fn flex_bg_size(&self) -> u32 {
         1 << self.log_groups_per_flex
+    }
+
+    /// Blocks per cluster, as a power of two (`cluster_ratio_bits`).
+    pub fn cluster_bits(&self) -> u32 {
+        self.log_cluster_size - self.log_block_size
+    }
+
+    /// Blocks per cluster (`EXT2FS_CLUSTER_RATIO`): 1 without bigalloc.
+    pub fn cluster_ratio(&self) -> u64 {
+        1 << self.cluster_bits()
+    }
+
+    /// Clusters spent on metadata across the filesystem: the superblock and
+    /// descriptor copies, bitmaps and inode tables, counted as
+    /// `ext2fs_count_used_clusters` counts them once the table has been
+    /// allocated. Without bigalloc that is [`overhead_blocks`]; with it a
+    /// cluster holding any metadata counts once (`s_overhead_clusters`).
+    ///
+    /// [`overhead_blocks`]: Self::overhead_blocks
+    pub fn overhead_clusters(&self) -> Result<u64> {
+        let bits = self.cluster_bits();
+        if bits == 0 {
+            return Ok(self.overhead_blocks());
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for group in 0..self.group_count {
+            let len = self.super_overhead(group) as u64;
+            if len > 0 {
+                ranges.push((self.group_first_block(group), len));
+            }
+            if self.flex_first_group(group) == group {
+                ranges.extend(self.flex_metadata_runs(group)?);
+            }
+        }
+        let mut clusters: Vec<(u64, u64)> = ranges
+            .into_iter()
+            .map(|(start, len)| (start >> bits, (start + len - 1) >> bits))
+            .collect();
+        clusters.sort_unstable();
+        let mut total = 0u64;
+        let mut open: Option<(u64, u64)> = None;
+        for (lo, hi) in clusters {
+            match open {
+                Some((a, b)) if lo <= b + 1 => open = Some((a, b.max(hi))),
+                Some((a, b)) => {
+                    total += b - a + 1;
+                    open = Some((lo, hi));
+                }
+                None => open = Some((lo, hi)),
+            }
+        }
+        if let Some((a, b)) = open {
+            total += b - a + 1;
+        }
+        Ok(total)
     }
 
     /// Total blocks spent on metadata across the filesystem.
@@ -833,6 +962,25 @@ fn validate_blocks_per_group(n: u32, block_size: u32) -> Result<u32> {
     Ok(n)
 }
 
+/// `mke2fs -C` (`invalid cluster size`: above 1 KiB, at most 512 MiB) and
+/// `The cluster size may not be smaller than the block size`. `mke2fs`
+/// takes the log of whatever it is given, rounding a size that is not a
+/// power of two down; this refuses it instead.
+fn validate_cluster_size(cluster: u32, block_size: u32) -> Result<()> {
+    const MAX: u32 = 512 << 20;
+    if !cluster.is_power_of_two() || cluster > MAX {
+        return Err(Error::invalid(format!(
+            "invalid cluster size {cluster}: a power of two up to {MAX}"
+        )));
+    }
+    if cluster < block_size {
+        return Err(Error::invalid(format!(
+            "the cluster size {cluster} may not be smaller than the block size {block_size}"
+        )));
+    }
+    Ok(())
+}
+
 /// `mke2fs -i`: `invalid inode ratio (min 1024/max 67108864)`, i.e.
 /// `EXT2_MIN_BLOCK_SIZE` to `EXT2_MAX_BLOCK_SIZE × 1024`.
 fn validate_inode_ratio(ratio: u32) -> Result<u32> {
@@ -1094,6 +1242,73 @@ mod tests {
         assert_eq!(at(133 * MIB, 16), (131_073, 131_089, 131_105));
         let (bb, ib, _) = at(64 * MIB, 0);
         assert_eq!(ib, bb + 8);
+    }
+
+    /// #12: `bigalloc` geometry against `mke2fs -t ext4 -O bigalloc [-C]`
+    /// 1.47.3 on files of each size: block and inode counts, reserved and
+    /// reserved-GDT blocks, clusters per group, the metadata's clusters
+    /// (`s_overhead_clusters` less the journal's) and group 0's tables.
+    #[test]
+    fn bigalloc_geometry_matches_mke2fs() {
+        const GIB: u64 = 1024 * MIB;
+        // (size, -C, blocks, inodes, reserved, rsv GDT, clusters/group,
+        //  groups, metadata clusters, group 0 (bb, ib, it))
+        let cases: [(u64, Option<u32>, u64, u32, u64, u16, u32, u32, u64, (u64, u64, u64)); 6] = [
+            (GIB, None, 262_144, 16_384, 13_107, 7, 32_768, 1, 579 - 512, (9, 25, 41)),
+            (GIB, Some(16_384), 262_144, 65_536, 13_107, 31, 32_768, 2, 3091 - 2048, (33, 35, 37)),
+            (8 * GIB, None, 2_097_152, 131_072, 104_857, 63, 32_768, 4, 1551 - 1024, (65, 69, 73)),
+            (5 * GIB, None, 1_310_720, 81_936, 65_536, 39, 32_768, 3, 1350 - 1024, (41, 44, 47)),
+            (64 * GIB, Some(1 << 20), 16_777_216, 65_536, 838_860, 7, 32_768, 2, 530 - 512, (9, 11, 13)),
+            (3 * GIB, Some(1 << 20), 786_432, 3072, 39_321, 1, 32_768, 1, 65 - 64, (3, 19, 35)),
+        ];
+        for (size, cluster, blocks, inodes, reserved, rsv, cpg, groups, meta, g0) in cases {
+            let mut params = Params::new(Profile::Ext4).features("bigalloc");
+            if let Some(c) = cluster {
+                params = params.cluster_size(c);
+            }
+            let name = format!("{} GiB -C {cluster:?}", size / GIB);
+            let g = Geometry::compute(size, &params).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(g.block_size, 4096, "{name}");
+            assert_eq!(1024u64 << g.log_cluster_size, cluster.unwrap_or(65_536) as u64, "{name}");
+            assert_eq!(
+                (g.blocks_count, g.inodes_count, g.r_blocks_count, g.reserved_gdt_blocks),
+                (blocks, inodes, reserved, rsv),
+                "{name}"
+            );
+            assert_eq!(g.clusters_per_group, cpg, "{name}");
+            assert_eq!(g.blocks_per_group as u64, (cpg as u64) << g.cluster_bits(), "{name}");
+            assert_eq!(g.group_count, groups, "{name}");
+            assert_eq!(g.overhead_clusters().unwrap(), meta, "{name}");
+            let l = g.group(0).unwrap();
+            assert_eq!((l.block_bitmap, l.inode_bitmap, l.inode_table), g0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cluster_size_is_refused_where_mke2fs_refuses_it() {
+        const GIB: u64 = 1024 * MIB;
+        // Without bigalloc; smaller than the block; past 512 MiB; and (here,
+        // where mke2fs would round down) not a power of two.
+        let plain = Params::new(Profile::Ext4).cluster_size(65_536);
+        assert!(matches!(Geometry::compute(GIB, &plain), Err(Error::InvalidParams(_))));
+        let big = Params::new(Profile::Ext4).features("bigalloc");
+        for c in [2048, 1 << 30, 3 * 65_536] {
+            let p = big.clone().cluster_size(c);
+            assert!(
+                matches!(Geometry::compute(GIB, &p), Err(Error::InvalidParams(_))),
+                "-C {c} accepted"
+            );
+        }
+        // bigalloc needs extents, as mke2fs refuses it without them.
+        let p = big.clone().features("bigalloc,^extent");
+        assert!(Geometry::compute(GIB, &p).is_err());
+        // 1 KiB blocks: refused rather than laid out with the superblock in
+        // block 1 of a filesystem whose first data block is 0.
+        let p = big.clone().block_size(1024);
+        assert!(matches!(Geometry::compute(GIB, &p), Err(Error::InvalidParams(_))));
+        // A cluster equal to the block is a cluster ratio of one.
+        let g = Geometry::compute(GIB, &big.clone().cluster_size(4096)).unwrap();
+        assert_eq!((g.cluster_bits(), g.clusters_per_group), (0, g.blocks_per_group));
     }
 
     #[test]
@@ -1463,28 +1678,36 @@ mod tests {
         // #29: the inode retry kept the block count trimmed for the old
         // group size, so 129 MiB at 4 KiB sectors was refused. Counts from
         // `mke2fs -n -t ext4 -b 4096` 1.47.3 on files of each size.
+        //
+        // The reserved count too: `ext2fs_initialize` rescales `mke2fs`'s 5 %
+        // of the device only when it trims a short last group, and an inode
+        // retry does not undo it, so 129 MiB reserves 1596 blocks, not 1651.
         let params = Params::new(Profile::Ext4).sector_size(4096);
-        for (mib, blocks, inodes) in [
-            (64u64, 16384u64, 16384u32),
-            (128, 32768, 32768),
-            (129, 33024, 33024),
-            (130, 33280, 33280),
-            (131, 33536, 33536),
-            (132, 33792, 33792),
-            (257, 65792, 65808),
-            (258, 66048, 66048),
-            (261, 66816, 66816),
-            (385, 98560, 98560),
-            (386, 98816, 98816),
-            (390, 99840, 99840),
-            (513, 131072, 32832),
-            (700, 179200, 44832),
-            (1024, 262144, 262144 / 4),
+        for (mib, blocks, inodes, reserved) in [
+            (64u64, 16384u64, 16384u32, 819u64),
+            (128, 32768, 32768, 1638),
+            (129, 33024, 33024, 1596),
+            (130, 33280, 33280, 1608),
+            (131, 33536, 33536, 1620),
+            (132, 33792, 33792, 1633),
+            (257, 65792, 65808, 3218),
+            (258, 66048, 66048, 3230),
+            (261, 66816, 66816, 3268),
+            (385, 98560, 98560, 4846),
+            (386, 98816, 98816, 4858),
+            (390, 99840, 99840, 4909),
+            (513, 131072, 32832, 6553),
+            (700, 179200, 44832, 8960),
+            (1024, 262144, 262144 / 4, 13107),
         ] {
             let g = Geometry::compute(mib * MIB, &params)
                 .unwrap_or_else(|e| panic!("{mib} MiB refused: {e}"));
             assert_eq!(g.block_size, 4096, "{mib} MiB");
-            assert_eq!((g.blocks_count, g.inodes_count), (blocks, inodes), "{mib} MiB");
+            assert_eq!(
+                (g.blocks_count, g.inodes_count, g.r_blocks_count),
+                (blocks, inodes, reserved),
+                "{mib} MiB"
+            );
         }
         for mib in 64..=1024u64 {
             let g = Geometry::compute(mib * MIB, &params)
