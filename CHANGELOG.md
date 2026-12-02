@@ -47,6 +47,11 @@
   with `mke2fs -O fast_commit`. Additive: `journal::default_fc_blocks`,
   `JournalSuperblock::encode_with_fc_blocks`. Replaying a fast-commit log
   in fsck is still not done (#21).
+- **fix(layout):** a last flex group with a single member (1, 17, 33…
+  groups) leaves a flex-size gap between its block bitmap, inode bitmap and
+  inode table, as `ext2fs_allocate_group_table`'s `table_offset` does (4 MiB
+  at 1 KiB blocks: 34, 50, 66, not 34, 35, 36). Found by the fast_commit
+  comparison; pinned to `mke2fs` at 4 and 133 MiB (#62).
 - **test(vm):** an xattr block the kernel shares between four inodes, then
   two, checks clean in `e2fsck` and `fsck-ext4`; `mke2fs -d` 1.47.3 does not
   share blocks (#35).

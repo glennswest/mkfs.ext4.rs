@@ -600,14 +600,30 @@ impl Geometry {
             Ok(block)
         };
 
+        // `ext2fs_allocate_group_table`'s `table_offset`: the inode bitmaps
+        // are searched for from the first block bitmap plus that many
+        // blocks, and the inode tables from the first inode bitmap plus it.
+        // A full flex group's is its size, a short last one's its member
+        // count — except that a last flex group of exactly one member gets
+        // `(last_grp & (size - 1)) + 1`'s 0 replaced by the full size, which
+        // leaves a gap: 1 KiB-block 4 MiB, one group, puts the block bitmap
+        // at 34, the inode bitmap at 50 and the table at 66 (#62).
+        let slots = if members == 1 && flex_first + 1 == self.group_count {
+            self.flex_bg_size() as u64
+        } else {
+            members as u64
+        };
+
         let mut block_bitmaps = Vec::with_capacity(members);
         for _ in 0..members {
             block_bitmaps.push(take_one(&mut cursor)?);
         }
+        cursor = cursor.max(block_bitmaps[0] + slots);
         let mut inode_bitmaps = Vec::with_capacity(members);
         for _ in 0..members {
             inode_bitmaps.push(take_one(&mut cursor)?);
         }
+        cursor = cursor.max(inode_bitmaps[0] + slots);
 
         // An inode table is one contiguous run, so a partial gap is no use.
         let mut inode_tables = Vec::with_capacity(members);
@@ -1058,6 +1074,26 @@ mod tests {
         for pair in groups.windows(2) {
             assert_eq!(pair[0].last_block + 1, pair[1].first_block);
         }
+    }
+
+    #[test]
+    fn a_last_flex_group_of_one_leaves_a_flex_sized_gap_as_mke2fs_does() {
+        // #62, from `mke2fs -t ext4` 1.47.3 on files of these sizes. 4 MiB:
+        // one 1 KiB-block group. 133 MiB: 17 groups, the last flex group
+        // (group 16) alone. 64 MiB: 8 groups in one short flex group, packed.
+        let params = Params::new(Profile::Ext4);
+        let at = |size: u64, group: u32| {
+            let g = Geometry::compute(size, &params).unwrap();
+            let l = g.group(group).unwrap();
+            (l.block_bitmap, l.inode_bitmap, l.inode_table)
+        };
+        assert_eq!(at(4 * MIB, 0), (34, 50, 66));
+        assert_eq!(at(133 * MIB, 0).0, 260);
+        assert_eq!(at(133 * MIB, 0).1, 276);
+        assert_eq!(at(133 * MIB, 15), (275, 291, 8452));
+        assert_eq!(at(133 * MIB, 16), (131_073, 131_089, 131_105));
+        let (bb, ib, _) = at(64 * MIB, 0);
+        assert_eq!(ib, bb + 8);
     }
 
     #[test]
