@@ -9,6 +9,23 @@
   writes nothing and exits 4. `-fn` remains read-only, and serious findings
   no longer advertise `-y` as a guaranteed repair. The disposable block-device
   VM checks a persisted file after repair (#58).
+- **fix(layout):** the too-many-inodes-per-group retry restores the device's
+  block count before shrinking the group, as `ext2fs_initialize` does; a
+  4 KiB-block filesystem a few MiB past a 128 MiB group (129 MiB at 4 KiB
+  sectors) was refused. Counts pinned to `mke2fs -n` 1.47.3 (#29).
+- **fix(layout):** `-O sparse_super2` writes `s_backup_bgs` as `mke2fs` does
+  (group 1 and the last group) and puts backups only there; `Filesystem`,
+  fsck and the `no_std` read path honour `s_backup_bgs` on images made
+  elsewhere. Additive: `layout::has_super_in`, `layout::sparse_super2_backups`,
+  `Geometry::backup_bgs` (#23).
+- **fix(fsck):** a full check reads every orphan file block. A block
+  without `EXT4_ORPHAN_BLOCK_MAGIC` or with a stale checksum — what
+  `ext4_init_orphan_info` refuses at mount — is `orphan-file-block-magic` /
+  `orphan-file-block-csum` (fixable); `-y` rewrites it with empty slots,
+  magic and checksum, `-n` writes nothing, `-p` halts. Additive:
+  `orphan::bad_orphan_file_blocks`, `orphan::reinit_orphan_file_block`,
+  `orphan::BadOrphanBlock`. VM case: corrupt block found, repaired, kernel
+  mounts and reads a file written before (#32).
 
 ### 2026-12-01
 - **docs:** Remove unverified e2fsprogs 1.47.4 behavior claims from the
