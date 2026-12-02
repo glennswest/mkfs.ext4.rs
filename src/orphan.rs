@@ -128,12 +128,12 @@ pub async fn release_orphans<D: BlockDevice>(
     // Win or lose, the head of the chain is not used again.
     fs.superblock_mut().last_orphan = 0;
 
+    // Neither the chain nor the orphan file can be trusted. e2fsck clears
+    // the orphan file's contents and orphan_present only after the full
+    // check (`check_init_orphan_file`), "to avoid clearing someone else's
+    // data": fsck does the same with its orphan file findings.
     if sb.state & state::ERROR_FS != 0 {
         out.skipped_for_errors = true;
-        if orphan_file {
-            clear_orphan_file(fs, &mut out).await?;
-        }
-        fs.superblock_mut().feature_ro_compat.remove(RoCompatFeatures::ORPHAN_PRESENT);
         fs.flush_superblock().await?;
         return Ok(out);
     }
@@ -151,14 +151,16 @@ pub async fn release_orphans<D: BlockDevice>(
                 out.errors.push(format!("orphan list loops back to inode {inum}"));
                 break;
             }
-            let next = match release_one(fs, &mut stats, inum, now, &mut out).await? {
-                Some(next) => next,
-                None => break,
-            };
+            // `release_orphan_inode` checks the next link before it releases
+            // this one: a chain that goes bad stops with the inode intact.
+            let next = fs.read_inode(inum).await?.dtime;
             if next != 0 && !legal(next) {
                 out.errors.push(format!(
                     "illegal inode {next} in the orphan list, after inode {inum}"
                 ));
+                break;
+            }
+            if release_one(fs, &mut stats, inum, now, &mut out).await?.is_none() {
                 break;
             }
             inum = next;
@@ -229,14 +231,40 @@ async fn release_one<D: BlockDevice>(
                 out.errors.push(format!("clearing orphaned inode {inum}: {e}"));
                 return Ok(None);
             }
-            if inode.file_acl != 0 {
-                release_xattr_block(fs, stats, inode.file_acl).await?;
-                inode.file_acl = 0;
+        }
+    }
+    // `release_inode_block`: a block outside the filesystem
+    // (PR_0_ORPHAN_ILLEGAL_BLOCK_NUM) or already free in the bitmap
+    // (PR_0_ORPHAN_ALREADY_CLEARED_BLOCK) stops the release, and with it the
+    // chain: the full check sorts it out. Checked before anything is freed.
+    {
+        let sb = fs.superblock();
+        if let Some(&b) = freed
+            .iter()
+            .find(|&&b| b < sb.first_data_block as u64 || b >= sb.blocks_count)
+        {
+            out.errors.push(format!("illegal block {b} found in orphaned inode {inum}"));
+            return Ok(None);
+        }
+        let mut seen = BTreeSet::new();
+        for &b in &freed {
+            if seen.insert(b >> bits) && !stats.in_use(fs, b).await? {
+                out.errors.push(format!("already cleared block {b} found in orphaned inode {inum}"));
+                return Ok(None);
             }
         }
     }
     for &block in &freed {
         stats.free_block(fs, block).await?;
+    }
+    // `release_acl`: the xattr block reference goes whether the inode is
+    // cleared or truncated, and whether or not it has a block map.
+    if inode.file_acl != 0 {
+        if let Err(e) = release_xattr_block(fs, stats, inum, inode.file_acl).await? {
+            out.errors.push(e);
+            return Ok(None);
+        }
+        inode.file_acl = 0;
     }
 
     if truncated {
@@ -265,17 +293,36 @@ fn has_valid_blocks(inode: &Inode) -> bool {
 }
 
 /// Drop one reference to an extended-attribute block, freeing it with the
-/// last: `ext2fs_adjust_ea_refcount3(.., -1, ..)`.
+/// last: `ext2fs_adjust_ea_refcount3(.., -1, ..)`. A block number outside
+/// the filesystem is dropped without freeing anything
+/// (`EXT2_ET_BAD_EA_BLOCK_NUM`); a block that fails
+/// `ext2fs_read_ext_attr3` (magic, `h_blocks`, checksum) stops the release.
 async fn release_xattr_block<D: BlockDevice>(
     fs: &mut Filesystem<D>,
     stats: &mut AllocStats,
+    inum: u32,
     block: u64,
-) -> Result<()> {
-    if block >= fs.superblock().blocks_count {
-        return Ok(());
+) -> Result<core::result::Result<(), String>> {
+    let sb = fs.superblock();
+    if block >= sb.blocks_count || block < sb.first_data_block as u64 {
+        return Ok(Ok(()));
     }
     let mut buf = fs.read_block(block).await?;
-    let refs = get_u32(&buf, xattr::block_off::H_REFCOUNT).saturating_sub(1);
+    let magic = get_u32(&buf, xattr::block_off::H_MAGIC);
+    if (magic != xattr::XATTR_MAGIC && magic != XATTR_MAGIC_V1)
+        || get_u32(&buf, xattr::block_off::H_BLOCKS) != 1
+    {
+        return Ok(Err(format!(
+            "orphaned inode {inum}: extended attribute block {block} has a bad header"
+        )));
+    }
+    if fs.has_metadata_csum() && !xattr::verify_block_csum(&buf, fs.csum_seed(), block) {
+        return Ok(Err(format!(
+            "orphaned inode {inum}: extended attribute block {block} fails its checksum"
+        )));
+    }
+    // `h_refcount += adjust`, unsigned as in the C.
+    let refs = get_u32(&buf, xattr::block_off::H_REFCOUNT).wrapping_sub(1);
     put_u32(&mut buf, xattr::block_off::H_REFCOUNT, refs);
     if fs.has_metadata_csum() {
         xattr::stamp_block_csum(&mut buf, fs.csum_seed(), block);
@@ -284,8 +331,11 @@ async fn release_xattr_block<D: BlockDevice>(
     if refs == 0 {
         stats.free_block(fs, block).await?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
+
+/// `EXT2_EXT_ATTR_MAGIC_v1`, which `check_ext_attr_header` accepts too.
+const XATTR_MAGIC_V1: u32 = 0xEA01_0000;
 
 /// The orphan file's blocks, in logical order.
 async fn orphan_file_blocks<D: BlockDevice>(
@@ -380,6 +430,11 @@ pub enum BadOrphanBlock {
     Magic,
     /// The tail's checksum does not match (`metadata_csum` only).
     Checksum,
+    /// A sound block that is not clean: a slot still names an inode, or,
+    /// without `metadata_csum`, the checksum word is not 0. After the orphan
+    /// release, `check_init_orphan_file` finds such a block left behind (a
+    /// release that stopped, or one skipped for errors): PR_6_ORPHAN_BLOCK_DIRTY.
+    Dirty,
 }
 
 /// Every orphan file block whose tail `ext4_init_orphan_info` would refuse,
@@ -417,6 +472,10 @@ pub async fn bad_orphan_file_blocks<D: BlockDevice>(
                 != orphan_block_csum(fs.csum_seed(), file_inum, file.generation, physical, &buf[..tail])
         {
             bad.push((physical, BadOrphanBlock::Checksum));
+        } else if buf[..tail].iter().any(|&b| b != 0)
+            || (!fs.has_metadata_csum() && get_u32(&buf, tail + 4) != 0)
+        {
+            bad.push((physical, BadOrphanBlock::Dirty));
         }
     }
     Ok(bad)
@@ -430,34 +489,6 @@ pub async fn reinit_orphan_file_block<D: BlockDevice>(fs: &Filesystem<D>, physic
     let file = fs.read_inode(file_inum).await?;
     let mut buf = vec![0u8; fs.block_size() as usize];
     write_orphan_block(fs, file_inum, file.generation, physical, &mut buf).await
-}
-
-async fn clear_orphan_file<D: BlockDevice>(
-    fs: &mut Filesystem<D>,
-    out: &mut OrphanRelease,
-) -> Result<()> {
-    let sb = fs.superblock().clone();
-    let file_inum = sb.orphan_file_inum;
-    if file_inum == 0 || file_inum > sb.inodes_count {
-        return Ok(());
-    }
-    let file = fs.read_inode(file_inum).await?;
-    let tail = fs.block_size() as usize - ORPHAN_TAIL_LEN;
-    let blocks = match orphan_file_blocks(fs, &file).await {
-        Ok(b) => b,
-        Err(e) => {
-            out.errors.push(format!("orphan file: {e}"));
-            return Ok(());
-        }
-    };
-    for physical in blocks {
-        let mut buf = fs.read_block(physical).await?;
-        if buf[..tail].iter().any(|&b| b != 0) {
-            buf[..tail].fill(0);
-            write_orphan_block(fs, file_inum, file.generation, physical, &mut buf).await?;
-        }
-    }
-    Ok(())
 }
 
 async fn write_orphan_block<D: BlockDevice>(
@@ -744,10 +775,26 @@ async fn collect_indirect_subtree<D: BlockDevice>(
 #[derive(Default)]
 struct AllocStats {
     block_bitmaps: BTreeMap<u32, Vec<u8>>,
+    /// The groups whose block bitmap a free changed: only these are written
+    /// (a bitmap read only to test a block stays as it is on disk).
+    changed_blocks: BTreeSet<u32>,
     inode_bitmaps: BTreeMap<u32, Vec<u8>>,
 }
 
 impl AllocStats {
+    /// Whether `block`'s cluster is marked in use, in the bitmap as this
+    /// release has left it so far.
+    async fn in_use<D: BlockDevice>(&mut self, fs: &Filesystem<D>, block: u64) -> Result<bool> {
+        let bits = fs.superblock().cluster_bits();
+        let group = fs.group_of_block(block);
+        let bit = (block - fs.group_first_block(group)) >> bits;
+        let bitmap = match self.block_bitmaps.entry(group) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(fs.read_block_bitmap(group).await?),
+        };
+        Ok(Filesystem::<D>::test_bit(bitmap, bit))
+    }
+
     /// `ext2fs_block_alloc_stats2(fs, block, -1)`. A block already free is
     /// left alone rather than counted free twice. Under bigalloc the bit is
     /// the block's cluster's, freed once for all its blocks (#12).
@@ -767,6 +814,7 @@ impl AllocStats {
             return Ok(());
         }
         Filesystem::<D>::set_bit(bitmap, bit, false);
+        self.changed_blocks.insert(group);
         fs.group_descs_mut()[group as usize].free_blocks_count += 1;
         fs.superblock_mut().free_blocks_count += 1 << bits;
         Ok(())
@@ -801,7 +849,7 @@ impl AllocStats {
 
     /// Write the bitmaps changed, with their checksums, and the descriptors.
     async fn flush<D: BlockDevice>(self, fs: &mut Filesystem<D>) -> Result<()> {
-        if self.block_bitmaps.is_empty() && self.inode_bitmaps.is_empty() {
+        if self.changed_blocks.is_empty() && self.inode_bitmaps.is_empty() {
             return Ok(());
         }
         let sb = fs.superblock().clone();
@@ -810,6 +858,9 @@ impl AllocStats {
         let bb_len = (sb.clusters_per_group as usize).div_ceil(8);
         let ib_len = (sb.inodes_per_group as usize).div_ceil(8);
         for (group, bitmap) in &self.block_bitmaps {
+            if !self.changed_blocks.contains(group) {
+                continue;
+            }
             let desc = &mut fs.group_descs_mut()[*group as usize];
             desc.flags &= !crate::structs::group_desc::bg_flags::BLOCK_UNINIT;
             if has_csum {

@@ -505,6 +505,7 @@ pub async fn check_opened<D: BlockDevice>(
             let (code, what) = match why {
                 orphan::BadOrphanBlock::Magic => ("orphan-file-block-magic", "has no orphan block magic"),
                 orphan::BadOrphanBlock::Checksum => ("orphan-file-block-csum", "checksum does not match"),
+                orphan::BadOrphanBlock::Dirty => ("orphan-file-block-dirty", "is not clean"),
             };
             orphan_block_fixes.push((report.problems.len(), physical));
             report.push(
@@ -545,6 +546,31 @@ pub async fn check_opened<D: BlockDevice>(
         }
         break (state, desc_csum_fixes, orphan_block_fixes);
     };
+    // `check_init_orphan_file`'s answer: orphan_present over an orphan file
+    // that is clean (PR_6_ORPHAN_PRESENT_CLEAN_FILE, which a "no" leaves
+    // as it is without counting it an error), or one whose blocks this check
+    // rewrites clean (cleared without a message, `ret == 2`).
+    let clear_orphan_present = {
+        let sb = fs.superblock();
+        if sb.feature_compat.contains(CompatFeatures::ORPHAN_FILE)
+            && sb.feature_ro_compat.contains(RoCompatFeatures::ORPHAN_PRESENT)
+        {
+            if orphan_block_fixes.is_empty() {
+                let index = report.problems.len();
+                report.push(
+                    6,
+                    "orphan-present-clean-file",
+                    if options.writes() { Severity::Fixable } else { Severity::Info },
+                    "feature orphan_present is set but the orphan file is clean".into(),
+                );
+                Some(Some(index))
+            } else {
+                Some(None)
+            }
+        } else {
+            None
+        }
+    };
     pass3_connectivity(fs, &mut report, &mut state).await?;
     let link_fixes = pass4_link_counts(fs, &mut report, &mut state, options.writes()).await?;
 
@@ -566,6 +592,12 @@ pub async fn check_opened<D: BlockDevice>(
         for (index, physical) in orphan_block_fixes {
             orphan::reinit_orphan_file_block(fs, physical).await?;
             report.problems[index].fixed = true;
+        }
+        if let Some(index) = clear_orphan_present {
+            fs.superblock_mut().feature_ro_compat.remove(RoCompatFeatures::ORPHAN_PRESENT);
+            if let Some(index) = index {
+                report.problems[index].fixed = true;
+            }
         }
         // Link counts only from a complete count of names (#42).
         if state.names_complete {
@@ -858,6 +890,9 @@ const PREEN_OK: &[&str] = &[
     "recover-flag-without-journal",
     "link-count-wrong",
     "dir-link-overflow",
+    // PR_6_ORPHAN_BLOCK_DIRTY, PR_6_ORPHAN_PRESENT_CLEAN_FILE.
+    "orphan-file-block-dirty",
+    "orphan-present-clean-file",
     // PR_0_GDT_ITABLE_UNUSED, PR_2_INOREF_IN_UNUSED /
     // PR_2_INOREF_BG_INO_UNINIT, PR_1_BAD_I_SIZE.
     "itable-unused-wrong",

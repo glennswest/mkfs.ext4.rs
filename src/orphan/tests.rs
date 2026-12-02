@@ -492,3 +492,80 @@ async fn bigalloc_orphans_free_whole_clusters() {
         assert!(again.is_clean(), "{what}: {:?}", again.problems);
     }
 }
+
+/// `release_inode_block`: an orphan with a block already free in the
+/// bitmap stops the release before anything of it is freed
+/// (PR_0_ORPHAN_ALREADY_CLEARED_BLOCK), and the full check runs (audit,
+/// batch 1).
+#[tokio::test]
+async fn an_orphan_holding_a_free_block_stops_the_release() {
+    let dev = formatted(Profile::Ext4).await;
+    let mut fs = Filesystem::open(&dev).await.unwrap();
+    let size = 5 * fs.block_size() as u64;
+    let (a, blocks) = make_file(&mut fs, 5, 1, size, 0).await;
+    chain(&mut fs, &[a]).await;
+    // Free the file's last block behind its back.
+    let last = *blocks.last().unwrap();
+    let mut desc = fs.group_descs()[0];
+    let mut bb = fs.read_block_bitmap(0).await.unwrap();
+    Filesystem::<&MemDevice>::set_bit(&mut bb, last - fs.group_first_block(0), false);
+    let len = (fs.superblock().clusters_per_group as usize).div_ceil(8);
+    fs.stamp_bitmap_csum(&mut desc, &bb[..len], true);
+    fs.write_block(desc.block_bitmap, &bb).await.unwrap();
+    fs.group_descs_mut()[0] = desc;
+    fs.flush_group_descs().await.unwrap();
+    let before = fs.read_inode(a).await.unwrap();
+    let free_before = fs.superblock().free_blocks_count;
+
+    let out = release_orphans(&mut fs, 1_700_000_100).await.unwrap();
+    assert!(out.released.is_empty(), "{:?}", out.released.len());
+    assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+    assert!(out.errors[0].contains("already cleared"), "{:?}", out.errors);
+    // Nothing of the inode was freed, and the inode is as it was.
+    assert_eq!(fs.superblock().free_blocks_count, free_before);
+    assert_eq!(fs.superblock().last_orphan, 0);
+    let bb = fs.read_block_bitmap(0).await.unwrap();
+    assert!(Filesystem::<&MemDevice>::test_bit(&bb, blocks[0] - fs.group_first_block(0)));
+    let after = fs.read_inode(a).await.unwrap();
+    assert_eq!((after.links_count, after.blocks, after.dtime), (before.links_count, before.blocks, before.dtime));
+}
+
+/// With ERROR_FS the orphan file is left for after the check, as e2fsck
+/// leaves it for `check_init_orphan_file`: then the slot is found not clean,
+/// the block rewritten and orphan_present cleared (audit, batch 1).
+#[tokio::test]
+async fn with_errors_the_orphan_file_is_cleared_after_the_check() {
+    let dev = formatted(Profile::Ext4).await;
+    let mut fs = Filesystem::open(&dev).await.unwrap();
+    let bs = fs.block_size() as u64;
+    // A slot naming a live inode: had the release run, it would have
+    // truncated the root directory to its size, a no-op; it must not run.
+    let a = ino::ROOT;
+    let file = fs.read_inode(fs.superblock().orphan_file_inum).await.unwrap();
+    let blocks = orphan_file_blocks(&fs, &file).await.unwrap();
+    let mut buf = fs.read_block(blocks[0]).await.unwrap();
+    put_u32(&mut buf, 0, a);
+    let orphan_inum = fs.superblock().orphan_file_inum;
+    write_orphan_block(&fs, orphan_inum, file.generation, blocks[0], &mut buf).await.unwrap();
+    fs.superblock_mut().feature_ro_compat.insert(RoCompatFeatures::ORPHAN_PRESENT);
+    fs.superblock_mut().state |= state::ERROR_FS;
+    fs.flush_superblock().await.unwrap();
+    drop(fs);
+
+    // Read-only: found, nothing written.
+    let before = dev.to_vec();
+    let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+    assert!(codes(&report).contains(&"orphan-file-block-dirty"), "{:?}", report.problems);
+    assert!(dev.to_vec() == before);
+
+    let report = check(&dev, &FsckOptions::repair()).await.unwrap();
+    assert!(!report.notes().any(|p| p.code == "orphan-released"), "{:?}", report.problems);
+    assert!(codes(&report).contains(&"orphan-file-block-dirty"), "{:?}", report.problems);
+    let fs = Filesystem::open(&dev).await.unwrap();
+    assert!(!fs.superblock().feature_ro_compat.contains(RoCompatFeatures::ORPHAN_PRESENT));
+    let buf = fs.read_block(blocks[0]).await.unwrap();
+    assert!(buf[..bs as usize - ORPHAN_TAIL_LEN].iter().all(|&x| x == 0));
+    assert_eq!(fs.read_inode(a).await.unwrap().links_count, 3);
+    drop(fs);
+    assert!(check(&dev, &FsckOptions::check_only().force(true)).await.unwrap().is_clean());
+}
