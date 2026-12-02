@@ -26,6 +26,12 @@
   `orphan::bad_orphan_file_blocks`, `orphan::reinit_orphan_file_block`,
   `orphan::BadOrphanBlock`. VM case: corrupt block found, repaired, kernel
   mounts and reads a file written before (#32).
+- **fix(layout):** under meta_bg with `first_meta_bg` > 0 each classic
+  descriptor copy holds `min(first_meta_bg, desc_blocks)` blocks
+  (`old_desc_blocks`, as ext2fs lays it out and flushes it), not the whole
+  table; `Filesystem::desc_blocks_in_group` (fsck's claims) agrees. Additive:
+  `Geometry::old_desc_blocks`. `meta_bg_e2fsprogs` adds a 64 GiB
+  first_meta_bg 3 case for `e2fsck -fn` (#37).
 
 ### 2026-12-01
 - **docs:** Remove unverified e2fsprogs 1.47.4 behavior claims from the

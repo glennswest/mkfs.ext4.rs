@@ -548,8 +548,12 @@ impl<D: BlockDevice> Filesystem<D> {
         if !self.group_has_desc(group) {
             return 0;
         }
-        if !self.meta_bg() || group / self.desc_per_block() < self.superblock.first_meta_bg {
+        if !self.meta_bg() {
             self.superblock.gdt_blocks() + self.superblock.reserved_gdt_blocks as u32
+        } else if group / self.desc_per_block() < self.superblock.first_meta_bg {
+            // `old_desc_blocks`: under meta_bg only the blocks before
+            // `first_meta_bg` are classic (#37).
+            self.superblock.first_meta_bg.min(self.superblock.gdt_blocks())
         } else {
             1
         }

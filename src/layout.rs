@@ -479,10 +479,25 @@ impl Geometry {
         if !self.group_has_desc(group) {
             return 0;
         }
-        if !self.meta_bg || self.meta_bg_of(group) < self.first_meta_bg {
+        if !self.meta_bg {
             self.desc_blocks + self.reserved_gdt_blocks as u32
+        } else if self.meta_bg_of(group) < self.first_meta_bg {
+            self.old_desc_blocks()
         } else {
             1
+        }
+    }
+
+    /// Blocks of the classic table each of its copies holds
+    /// (`old_desc_blocks` in `ext2fs_super_and_bgd_loc2` / `ext2fs_flush2`):
+    /// the whole table and its reserved blocks without meta_bg, and under it
+    /// only the blocks before `first_meta_bg` (#37). Every later block lives
+    /// in its own meta block group.
+    pub fn old_desc_blocks(&self) -> u32 {
+        if self.meta_bg {
+            self.first_meta_bg.min(self.desc_blocks)
+        } else {
+            self.desc_blocks + self.reserved_gdt_blocks as u32
         }
     }
 
@@ -947,6 +962,34 @@ mod tests {
         // Without the flag s_backup_bgs stays zero.
         let classic = Geometry::compute(1024 * MIB, &Params::new(Profile::Ext4).no_journal()).unwrap();
         assert_eq!(classic.backup_bgs(), [0, 0]);
+    }
+
+    #[test]
+    fn a_classic_copy_under_meta_bg_holds_first_meta_bg_blocks() {
+        // #37: 64 GiB at 4 KiB blocks, 64bit: 512 groups, 8 descriptor
+        // blocks. With first_meta_bg 3, each classic copy (superblock groups
+        // of meta groups 0..2) holds 3 blocks, not 8; later meta groups keep
+        // one block in their first, second and last group.
+        let mut params = Params::new(Profile::Ext4).no_journal().features("meta_bg");
+        params.first_meta_bg = Some(3);
+        let g = Geometry::compute(64 * 1024 * MIB, &params).unwrap();
+        assert!(g.meta_bg);
+        assert_eq!((g.desc_blocks, g.first_meta_bg, g.old_desc_blocks()), (8, 3, 3));
+        let size = g.meta_bg_size();
+        for group in [0, 1, 3, 5, 7, 9, 25, 27, 49, 81] {
+            assert!(g.meta_bg_of(group) < 3 || group >= 3 * size, "group {group}");
+            if g.meta_bg_of(group) < 3 {
+                assert_eq!(g.desc_blocks_in_group(group), 3, "group {group}");
+            }
+        }
+        assert_eq!(g.desc_blocks_in_group(3 * size), 1);
+        assert_eq!(g.desc_blocks_in_group(3 * size + 1), 1);
+        assert_eq!(g.desc_blocks_in_group(3 * size + 2), 0);
+        // first_meta_bg past the table: every block classic, none extra.
+        params.first_meta_bg = Some(100);
+        let g = Geometry::compute(64 * 1024 * MIB, &params).unwrap();
+        assert_eq!(g.old_desc_blocks(), 8);
+        assert_eq!(g.desc_blocks_in_group(1), 8);
     }
 
     #[test]

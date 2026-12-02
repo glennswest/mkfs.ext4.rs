@@ -28,8 +28,15 @@ async fn a_meta_bg_descriptor_flush_checks_clean_with_e2fsck() {
     }
     // 16 GiB at 4 KiB blocks: 128 groups, two descriptor blocks; 64 GiB:
     // 512 groups, eight. Sparse files, so they cost what is written.
-    for (size, features) in [(16 * GIB, "meta_bg"), (64 * GIB, "meta_bg"), (64 * GIB, "^meta_bg")] {
-        let name = format!("{} GiB {features}", size / GIB);
+    // 64 GiB meta_bg with first_meta_bg 3: three classic blocks in every
+    // superblock group of meta group 0..2, the rest distributed (#37).
+    for (size, features, first_meta_bg) in [
+        (16 * GIB, "meta_bg", None),
+        (64 * GIB, "meta_bg", None),
+        (64 * GIB, "meta_bg", Some(3)),
+        (64 * GIB, "^meta_bg", None),
+    ] {
+        let name = format!("{} GiB {features} first_meta_bg {first_meta_bg:?}", size / GIB);
         let tmp = tempfile::tempdir().unwrap();
         let img = tmp.path().join("fs.img");
         let dev = FileDevice::create(&img, size).await.unwrap();
@@ -38,12 +45,15 @@ async fn a_meta_bg_descriptor_flush_checks_clean_with_e2fsck() {
             .features(features)
             .uuid(*b"0123456789abcdef")
             .mkfs_time(1_700_000_000);
+        let mut params = params;
+        params.first_meta_bg = first_meta_bg;
         format(&dev, &params).await.unwrap();
 
         // Change every descriptor's checksummed content and flush, then put
         // it back and flush again: both flushes reach every copy.
         let mut fs = Filesystem::open(&dev).await.unwrap();
         assert_eq!(fs.meta_bg(), features == "meta_bg", "{name}");
+        assert_eq!(fs.superblock().first_meta_bg, first_meta_bg.unwrap_or(0), "{name}");
         let real = fs.group_descs().to_vec();
         for desc in fs.group_descs_mut() {
             desc.flags ^= 0x8000;

@@ -1180,10 +1180,15 @@ async fn write_filesystem_chunked<D: BlockDevice + ?Sized>(
             );
         }
 
-        // Every copy of these descriptor blocks.
-        for &copy in &classic_copies {
-            dev.write_at((copy + first_block as u64) * block_size, &table)
-                .await?;
+        // Every classic copy of these descriptor blocks: under meta_bg only
+        // the blocks before `first_meta_bg` are classic (#37).
+        let classic_end = if g.meta_bg { g.old_desc_blocks() } else { g.desc_blocks };
+        if first_block < classic_end {
+            let n = blocks.min(classic_end - first_block) as usize * g.block_size as usize;
+            for &copy in &classic_copies {
+                dev.write_at((copy + first_block as u64) * block_size, &table[..n])
+                    .await?;
+            }
         }
         if g.meta_bg {
             for i in 0..blocks {
