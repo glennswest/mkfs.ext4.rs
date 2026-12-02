@@ -845,10 +845,38 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         None
     };
 
+    let requested = match params.journal {
+        _ if !geom.features.compat.contains(CompatFeatures::HAS_JOURNAL) => None,
+        JournalSize::None | JournalSize::Default => None,
+        JournalSize::Blocks(n) => Some(n as u64),
+        JournalSize::Megabytes(mb) => Some(mb as u64 * 1024 / (geom.block_size as u64 / 1024)),
+    };
+    // An asked-for size is bounded as `figure_journal_size` bounds it, before
+    // anything is written: 1024 to 10,240,000 blocks with the fast-commit
+    // area, and at most half the blocks free after the metadata.
+    let default_fc = if geom.features.compat.contains(CompatFeatures::FAST_COMMIT) {
+        journal::default_fc_blocks(geom.blocks_count).unwrap_or(0) as u64
+    } else {
+        0
+    };
+    if let Some(n) = requested {
+        let total = n + default_fc;
+        if !(1024..=10_240_000).contains(&total) {
+            return Err(Error::InvalidParams(format!(
+                "The total requested journal size is {total} blocks; it must be between \
+                 1024 and 10240000 blocks"
+            )));
+        }
+        if total > geom.blocks_count.saturating_sub(geom.overhead_blocks()) / 2 {
+            return Err(Error::InvalidParams(
+                "Total journal size too big for filesystem".into(),
+            ));
+        }
+    }
     let journal_blocks = match params.journal {
         _ if !geom.features.compat.contains(CompatFeatures::HAS_JOURNAL) => 0,
         JournalSize::None => 0,
-        JournalSize::Blocks(n) => n,
+        JournalSize::Blocks(_) | JournalSize::Megabytes(_) => requested.unwrap_or(0) as u32,
         JournalSize::Default => journal::default_journal_blocks(geom.blocks_count).unwrap_or(0),
     };
     // `-O fast_commit`: the fast-commit area follows the log inside the

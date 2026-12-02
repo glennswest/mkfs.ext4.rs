@@ -6,7 +6,7 @@ authors = ["Glenn West"]
 description = "Async, parallel ext2/ext3/ext4 formatter and checker in pure Rust — a from-scratch reimplementation of mke2fs and e2fsck"
 repository = "https://github.com/glennswest/mkfs.ext4.rs"
 license = "MIT OR Apache-2.0"
-rust-version = "1.75"
+rust-version = "1.85"
 keywords = ["ext4", "mkfs", "filesystem", "fsck", "async"]
 categories = ["filesystem", "asynchronous"]
 
@@ -51,7 +51,7 @@ default = ["std", "cli"]
 # existing consumer is unaffected. Turning it off leaves the synchronous
 # `read` path and the on-disk structures — which is what a UEFI driver links,
 # since it has no allocator beyond `alloc`, no runtime and no `std`.
-std = ["dep:tokio", "dep:async-trait", "dep:futures", "dep:uuid", "dep:tracing", "dep:crc32c"]
+std = ["dep:tokio", "dep:async-trait", "dep:futures", "dep:uuid", "dep:tracing", "dep:crc32c", "dep:rustix", "thiserror/std"]
 # The mkfs.ext4 / fsck.ext4 binaries. Library consumers turn this off.
 cli = ["std", "dep:clap", "dep:tracing-subscriber", "dep:anyhow", "tokio/rt-multi-thread"]
 
@@ -72,4 +72,4 @@ required-features = ["cli"]
 lto = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.4", features = ["fs"] }
+rustix = { version = "1.1.4", features = ["fs"], optional = true }

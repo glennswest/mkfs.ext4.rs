@@ -67,6 +67,21 @@ struct Args {
     #[arg(short = 'C', value_name = "FD", allow_negative_numbers = true)]
     progress_fd: Option<i32>,
 
+    // e2fsck's flags that change nothing here, accepted so scripts carry
+    // over: -r (interactive repair, "what we do by default, anyway"), -d
+    // (debugging output), -F (flush buffers first: every open here is
+    // uncached), -I / -P (cache size hints for inode and dirent buffers).
+    #[arg(short = 'r', hide = true)]
+    _interactive: bool,
+    #[arg(short = 'd', hide = true, action = clap::ArgAction::Count)]
+    _debug: u8,
+    #[arg(short = 'F', hide = true)]
+    _flush: bool,
+    #[arg(short = 'I', hide = true, value_name = "BUFFERS")]
+    _inode_buffer_blocks: Option<u32>,
+    #[arg(short = 'P', hide = true, value_name = "SIZE")]
+    _process_inode_size: Option<u32>,
+
     // e2fsck's flags this checker cannot honour. Declared so they are refused
     // by name, with e2fsck's usage exit, rather than as unknown arguments.
     #[arg(short = 'b', hide = true)]
@@ -152,10 +167,15 @@ async fn run(args: &Args) -> i32 {
     let opened = if args.yes || args.preen {
         FileDevice::open_exclusive(&args.device).await
     } else {
-        FileDevice::open(&args.device).await
+        FileDevice::open_read_only(&args.device).await
     };
+    // e2fsck opens read-write only when it may repair (unix.c, EXT2_FLAG_RW).
     #[cfg(not(target_os = "linux"))]
-    let opened = FileDevice::open(&args.device).await;
+    let opened = if args.yes || args.preen {
+        FileDevice::open(&args.device).await
+    } else {
+        FileDevice::open_read_only(&args.device).await
+    };
     let device = match opened {
         Ok(d) => d,
         Err(e) => {

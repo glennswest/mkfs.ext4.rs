@@ -262,7 +262,7 @@ impl<D: BlockDevice> CachedDevice<D> {
             // block's start. A short block is the device's last, so a run
             // never has to bridge one.
             let next_joins = d1 == blen
-                && blocks.contains(&(blk + 1))
+                && blocks.binary_search(&(blk + 1)).is_ok()
                 && cache
                     .map
                     .get(&(blk + 1))

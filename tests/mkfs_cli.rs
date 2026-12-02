@@ -127,26 +127,118 @@ fn the_preview_and_the_format_agree() {
     }
 }
 
+/// A count that cannot be read is refused before anything is written.
 #[test]
-fn a_count_past_the_device_is_refused_and_writes_nothing() {
+fn a_count_that_cannot_be_read_is_refused_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path());
     let path = path.as_str();
     for args in [
-        &["-b", "4096", path, "16385"][..],
-        &[path, "65537"][..],
-        &[path, "1G"][..],
-        &["-n", path, "1G"][..],
         &[path, "0"][..],
         &[path, "12x"][..],
         &[path, "M"][..],
         &[path, "99999999999999999999"][..],
     ] {
         let out = mkfs(args);
-        assert!(!out.status.success(), "{args:?} was accepted\n{}", text(&out));
+        assert_eq!(out.status.code(), Some(1), "{args:?} was accepted\n{}", text(&out));
         assert!(
             std::fs::read(path).unwrap().iter().all(|&b| b == FILL),
             "{args:?} wrote to the device"
         );
+    }
+}
+
+/// `mke2fs` creates a missing image file at the size asked for, and writes a
+/// regular file past its end (audit, batch 1): a count past the file grows
+/// it. `-n` with a count previews a file that does not exist yet and creates
+/// nothing.
+#[test]
+fn an_image_file_is_created_or_grown_to_the_size_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.img");
+    let new = new.to_str().unwrap();
+
+    let out = mkfs(&["-n", new, "32M"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!Path::new(new).exists(), "-n created the file");
+
+    let out = mkfs(&["-q", new, "32M"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let img = std::fs::read(new).unwrap();
+    assert_eq!(img.len() as u64, 32 * MIB);
+    assert_eq!(superblock_size(&img), 32 * MIB);
+
+    let path = image(dir.path());
+    let out = mkfs(&["-q", "-b", "4096", path.as_str(), "16385"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let img = std::fs::read(&path).unwrap();
+    assert_eq!(superblock_size(&img), 16385 * 4096);
+    for p in [new, path.as_str()] {
+        let out = run(env!("CARGO_BIN_EXE_fsck-ext4"), &["-fn", p]);
+        assert_eq!(out.status.code(), Some(0), "{p}\n{}", text(&out));
+    }
+
+    // No size and no file: mke2fs's refusal.
+    let out = mkfs(&[dir.path().join("absent.img").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+}
+
+/// The options `mke2fs` scripts pass are read as `mke2fs` reads them
+/// (audit, batch 1): `-F`, `-j`, `-b 4k`, `-i 16k`, repeated `-O`,
+/// `-J size=`, `-E`, `-T`, `-U clear`; one it cannot honour is refused by
+/// name with `mke2fs`'s usage exit, 1.
+#[test]
+fn mke2fs_options_are_read_as_mke2fs_reads_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path());
+    let path = path.as_str();
+    let preview = |args: &[&str]| -> String {
+        let mut full = vec!["-n"];
+        full.extend_from_slice(args);
+        full.push(path);
+        let out = mkfs(&full);
+        assert!(out.status.success(), "{args:?}\n{}", text(&out));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let field = |out: &str, name: &str| -> String {
+        out.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no {name} in {out}"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(field(&preview(&["-F", "-F", "-b", "4k"]), "Block size:"), "4096");
+    assert_eq!(field(&preview(&["-b", "4096", "-i", "16k"]), "Inodes:"), "4096");
+    assert_eq!(field(&preview(&["-T", "news"]), "Block size:"), "4096");
+    assert_eq!(field(&preview(&["-T", "news"]), "Inodes:"), "16384");
+    let f = field(&preview(&["-O", "^has_journal", "-O", "^metadata_csum"]), "Features:");
+    assert!(!f.contains("has_journal") && !f.contains("metadata_csum"), "{f}");
+    let f = field(&preview(&["-t", "ext2", "-j"]), "Features:");
+    assert!(f.contains("has_journal"), "{f}");
+    let f = field(&preview(&["-t", "ext2", "-J", "size=4"]), "Features:");
+    assert!(f.contains("has_journal"), "{f}");
+    preview(&["-E", "lazy_itable_init=1,nodiscard", "-E", "lazy_journal_init=0"]);
+
+    // A real format with -J size=4 at 4 KiB blocks: a 1024-block journal.
+    let out = mkfs(&["-F", "-b", "4096", "-J", "size=4", "-U", "clear", path]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("Journal: 1024 blocks"), "{}", text(&out));
+    let img = std::fs::read(path).unwrap();
+    assert!(img[1024 + 0x68..1024 + 0x78].iter().all(|&b| b == 0), "-U clear");
+    let out = run(env!("CARGO_BIN_EXE_fsck-ext4"), &["-fn", path]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    for args in [
+        &["-c", path][..],
+        &["-E", "stride=16", path][..],
+        &["-J", "device=/dev/sdz", path][..],
+        &["-J", "size=1", path][..],
+        &["-e", "panic", path][..],
+        &["-r", "0", path][..],
+        &["-m", "60", path][..],
+        &["--no-such-option", path][..],
+    ] {
+        let out = mkfs(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} accepted\n{}", text(&out));
     }
 }

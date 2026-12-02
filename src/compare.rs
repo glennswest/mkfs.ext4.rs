@@ -569,8 +569,17 @@ async fn compare_directories<A: BlockDevice, B: BlockDevice>(
     report: &mut ComparisonReport,
 ) -> Result<()> {
     let mut queue = vec![("/".to_string(), ino::ROOT, ino::ROOT)];
+    // A corrupt image can name a directory from below it: each pair of
+    // directories is walked once.
+    let mut seen = std::collections::BTreeSet::new();
 
     while let Some((path, l_ino, r_ino)) = queue.pop() {
+        if report.truncated {
+            break;
+        }
+        if !seen.insert((l_ino, r_ino)) {
+            continue;
+        }
         let l_inode = left.read_inode(l_ino).await?;
         let r_inode = right.read_inode(r_ino).await?;
         if !l_inode.is_dir() || !r_inode.is_dir() {

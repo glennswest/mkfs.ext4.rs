@@ -126,6 +126,17 @@ impl SizeType {
         }
     }
 
+    /// The `[fs_types]` name `mke2fs.conf` gives this class.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SizeType::Floppy => "floppy",
+            SizeType::Small => "small",
+            SizeType::Default => "default",
+            SizeType::Big => "big",
+            SizeType::Huge => "huge",
+        }
+    }
+
     /// Default bytes-per-inode for this class.
     pub fn inode_ratio(&self) -> u32 {
         match self {
@@ -136,6 +147,45 @@ impl SizeType {
             SizeType::Huge => 65536,
         }
     }
+}
+
+/// What `mke2fs.conf.in` sets for one `[fs_types]` usage type: block size,
+/// inode ratio, inode size, each `None` where the type leaves it to
+/// `[defaults]`. `largefile`'s `blocksize = -1` is the page size, 4096.
+fn usage_type(name: &str) -> Option<(Option<u32>, Option<u32>, Option<u16>)> {
+    Some(match name {
+        "small" => (Some(1024), Some(4096), None),
+        "floppy" => (Some(1024), Some(8192), None),
+        "big" => (None, Some(32768), None),
+        "huge" => (None, Some(65536), None),
+        "news" => (None, Some(4096), None),
+        "largefile" => (Some(4096), Some(1_048_576), None),
+        "largefile4" => (Some(4096), Some(4_194_304), None),
+        "hurd" => (Some(4096), None, Some(128)),
+        _ => return None,
+    })
+}
+
+/// Whether `mke2fs.conf.in` defines this usage type (`-T`).
+pub fn is_usage_type(name: &str) -> bool {
+    name == "default" || usage_type(name).is_some()
+}
+
+/// The block size, inode ratio and inode size `mke2fs` takes from its profile
+/// for a filesystem of this class, or of these `-T` usage types
+/// (`parse_fs_type`, then `get_int_from_profile`: the last type that sets a
+/// value wins, `[defaults]` otherwise: 4096, 16384, 256).
+pub fn profile_defaults(class: SizeType, usage_types: Option<&str>) -> (u32, u32, u16) {
+    let (mut bs, mut ratio, mut isize) = (4096, 16384, 256);
+    let list = usage_types.unwrap_or(class.name());
+    for name in list.split(',') {
+        if let Some((b, r, i)) = usage_type(name) {
+            bs = b.unwrap_or(bs);
+            ratio = r.unwrap_or(ratio);
+            isize = i.unwrap_or(isize);
+        }
+    }
+    (bs, ratio, isize)
 }
 
 /// `mke2fs` default for `default_mntopts`: `acl,user_xattr`.
@@ -150,6 +200,9 @@ pub enum JournalSize {
     Default,
     /// An explicit number of blocks.
     Blocks(u32),
+    /// An explicit size in MiB, as `mke2fs -J size=N` takes it: converted to
+    /// blocks of the chosen block size (`jsize_to_blks`).
+    Megabytes(u32),
     /// No journal, whatever the profile says.
     None,
 }
@@ -239,6 +292,11 @@ pub struct Params {
     /// The e2fsprogs release whose `mke2fs` output to reproduce where
     /// releases differ (#28). The newest by default.
     pub e2fsprogs: E2fsprogs,
+    /// `mke2fs -T`: usage types from `mke2fs.conf`'s `[fs_types]`, comma
+    /// separated (`news`, `largefile`, `small`, ...). They replace the size
+    /// class, as `parse_fs_type` does, and the last one to set a value wins.
+    /// A name `mke2fs.conf` does not define is passed over (`mke2fs` warns).
+    pub usage_types: Option<String>,
 }
 
 /// An e2fsprogs release this formatter reproduces, where its `mke2fs`
@@ -312,6 +370,7 @@ impl Default for Params {
             resgid: 0,
             concurrency: None,
             e2fsprogs: E2fsprogs::default(),
+            usage_types: None,
         }
     }
 }

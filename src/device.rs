@@ -68,11 +68,12 @@ pub trait BlockDevice: Send + Sync {
     /// great deal, and on a thin volume the difference is allocation, not just
     /// speed.
     async fn write_zeroes(&self, offset: u64, len: u64) -> Result<()> {
-        const CHUNK: usize = 1 << 20;
-        let zeroes = vec![0u8; CHUNK.min(len as usize).max(1)];
+        const CHUNK: u64 = 1 << 20;
+        // In u64 until bounded: `len as usize` truncates on 32-bit targets.
+        let zeroes = vec![0u8; CHUNK.min(len).max(1) as usize];
         let mut written = 0u64;
         while written < len {
-            let n = ((len - written) as usize).min(zeroes.len());
+            let n = (len - written).min(zeroes.len() as u64) as usize;
             self.write_at(offset + written, &zeroes[..n]).await?;
             written += n as u64;
         }
@@ -101,9 +102,21 @@ pub struct FileDevice {
 impl FileDevice {
     /// Open an existing file or block device for formatting.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_mode(path.as_ref(), true).await
+    }
+
+    /// Open an existing file or block device for reading only, as `e2fsck
+    /// -n` and `mke2fs -n` do: a read-only image, a read-only block device or
+    /// a snapshot opens, and every write fails with the system's error
+    /// (`EBADF`) rather than reaching the device.
+    pub async fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_mode(path.as_ref(), false).await
+    }
+
+    async fn open_mode(path: &Path, write: bool) -> Result<Self> {
+        let path = path.to_path_buf();
         let file = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new().read(true).write(true).open(path)
+            std::fs::OpenOptions::new().read(true).write(write).open(path)
         })
         .await
         .map_err(|e| Error::io(0, io::Error::other(e)))?

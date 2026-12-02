@@ -97,7 +97,18 @@ impl Geometry {
             .resolve_features()
             .map_err(Error::IncompatibleFeatures)?;
 
+        // mke2fs -m: "invalid reserved blocks percent" outside 0..=50. More
+        // than half reserved is a superblock e2fsck calls corrupt.
+        if !(0.0..=50.0).contains(&params.reserved_percent) {
+            return Err(Error::InvalidParams(format!(
+                "invalid reserved blocks percent - {}",
+                params.reserved_percent
+            )));
+        }
+
         let class = SizeType::of(size_bytes);
+        let (profile_block_size, profile_inode_ratio, profile_inode_size) =
+            crate::params::profile_defaults(class, params.usage_types.as_deref());
 
         // The device's sector is the floor. `mke2fs` raises its default block
         // size to the logical sector size, which is why the same 256 MiB image
@@ -116,7 +127,7 @@ impl Geometry {
                 }
                 explicit
             }
-            None => class.block_size().max(sector_size),
+            None => profile_block_size.max(sector_size),
         };
         validate_block_size(block_size)?;
         let log_block_size = block_size.trailing_zeros() - 10;
@@ -148,7 +159,7 @@ impl Geometry {
             ));
         }
 
-        let inode_size = params.inode_size.unwrap_or(256);
+        let inode_size = params.inode_size.unwrap_or(profile_inode_size);
         validate_inode_size(inode_size, block_size)?;
 
         // A 1 KiB filesystem cannot put block 0 to use: the superblock lives at
@@ -179,7 +190,7 @@ impl Geometry {
                 // under bigalloc (an explicit `-i` is not).
                 let ratio = match params.inode_ratio {
                     Some(r) => validate_inode_ratio(r)?,
-                    None => class.inode_ratio().max(1024 << log_cluster_size),
+                    None => profile_inode_ratio.max(1024 << log_cluster_size),
                 } as u64;
                 let n = ((blocks_count * block_size as u64) / ratio).max(16);
                 match u32::try_from(n) {
@@ -1643,6 +1654,48 @@ mod tests {
         // accepted and capped.
         let p = with_bpg(base.clone().block_size(65536), 65536 * 8);
         assert_eq!(Geometry::compute(1024 * MIB, &p).unwrap().blocks_per_group, 65528);
+    }
+
+    /// `mke2fs -T`: the usage types replace the size class, and the last
+    /// type to set a value wins (`parse_fs_type`, `mke2fs.conf.in`).
+    #[test]
+    fn usage_types_replace_the_size_class() {
+        let geom = |size: u64, t: Option<&str>| {
+            let mut p = Params::new(Profile::Ext4);
+            p.usage_types = t.map(str::to_string);
+            Geometry::compute(size, &p).unwrap()
+        };
+        // 64 MiB is "small" (1 KiB blocks); -T default is [defaults]' 4 KiB.
+        assert_eq!(geom(64 * MIB, None).block_size, 1024);
+        assert_eq!(geom(64 * MIB, Some("default")).block_size, 4096);
+        // 1 GiB: news is one inode per 4 KiB, largefile one per MiB.
+        assert_eq!(geom(1024 * MIB, None).inodes_count, 65536);
+        assert_eq!(geom(1024 * MIB, Some("news")).inodes_count, 262_144);
+        assert_eq!(geom(1024 * MIB, Some("largefile")).inodes_count, 1024);
+        assert_eq!(geom(1024 * MIB, Some("news,largefile")).inodes_count, 1024);
+        assert_eq!(geom(1024 * MIB, Some("small")).block_size, 1024);
+        assert_eq!(geom(1024 * MIB, Some("hurd")).inode_size, 128);
+        // A name mke2fs.conf does not define is passed over.
+        assert_eq!(geom(1024 * MIB, Some("nosuch")).inodes_count, 65536);
+    }
+
+    /// `mke2fs -m`: 0 to 50 percent; anything else (or not a number) is
+    /// "invalid reserved blocks percent".
+    #[test]
+    fn reserved_percent_is_bounded_as_mke2fs_bounds_it() {
+        for m in [-1.0, 50.5, 60.0, 150.0, f64::NAN, f64::INFINITY] {
+            let mut p = Params::new(Profile::Ext4);
+            p.reserved_percent = m;
+            assert!(
+                matches!(Geometry::compute(64 * MIB, &p), Err(Error::InvalidParams(_))),
+                "-m {m} accepted"
+            );
+        }
+        for m in [0.0, 5.0, 50.0] {
+            let mut p = Params::new(Profile::Ext4);
+            p.reserved_percent = m;
+            assert!(Geometry::compute(64 * MIB, &p).is_ok(), "-m {m}");
+        }
     }
 
     #[test]
