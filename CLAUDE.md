@@ -57,6 +57,13 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
+- [ ] Issue #58 (P1): repair a primary metadata checksum mismatch in `-y`
+      after verifying a checksum-valid backup has matching filesystem geometry
+      and identity, and after the other fsck passes show no remaining errors.
+      Keep `-n` read-only; cover both on a disposable block device with a
+      mounted file read after repair. Build and run the kernel VM once for the
+      complete change.
+
 - [x] Issues #56 and #57 (P2): remove unverified e2fsprogs 1.47.4 behavior
       claims from the 2026-10-13 and 2026-11-07 research notes. Keep the
       upstream release-note link and #28's test-reference follow-up; neither
