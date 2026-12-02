@@ -713,7 +713,8 @@ pub fn has_super_in(group: u32, group_count: u32, features: &FeatureMasks) -> bo
 /// groups, `[0, 0]` (no backup) with one.
 pub fn sparse_super2_backups(group_count: u32) -> [u32; 2] {
     let last = group_count.saturating_sub(1);
-    let mut bgs = [1u32.min(last), u32::MAX.min(last)];
+    // ~0 clamped to the last group is the last group.
+    let mut bgs = [1u32.min(last), last];
     if bgs[1] == bgs[0] {
         bgs[1] = 0;
     }
