@@ -160,8 +160,9 @@ async fn skipping_writes_on_a_zeroed_medium_changes_nothing() {
 
 /// A journal too large to describe with the four extents that fit in an inode.
 ///
-/// Above about 56 GiB the journal needs more extents than the inode holds, so
-/// they move to an extent tree block of their own. That block is a tree node
+/// From 128 GiB at 4 KiB blocks (a 1 GiB journal, eight 32768-block extents
+/// as `ext2fs_fallocate` makes them, #65) the journal needs more extents than
+/// the inode holds, so they move to an extent tree block of their own. That block is a tree node
 /// like any other: with `metadata_csum` it carries a tail holding its checksum,
 /// the tail costs an entry's worth of room in the header's `max`, and it sits
 /// at `EXT4_EXTENT_TAIL_OFFSET` — after the last entry `max` counts, not at
@@ -169,8 +170,8 @@ async fn skipping_writes_on_a_zeroed_medium_changes_nothing() {
 ///
 /// Written without either, the filesystem is fine everywhere else and the
 /// journal cannot be read at all — `e2fsck` reports "Superblock has an invalid
-/// journal (inode 8)" and refuses to check the filesystem. Nothing smaller
-/// than 64 GiB reaches this path, which is why every fixture missed it.
+/// journal (inode 8)" and refuses to check the filesystem. No small fixture
+/// reaches this path, which is why every one of them missed it.
 ///
 /// Run at three block sizes on purpose. End-of-block and tail offset coincide
 /// only when the room after the header divides into entries with exactly four
@@ -189,7 +190,7 @@ async fn journal_extent_block_is_checksummed_at(block_size: u32) {
     // Sparse, and `zeroed_medium` keeps the writes down to tens of megabytes.
     std::fs::File::create(&path)
         .unwrap()
-        .set_len(64 * GIB)
+        .set_len(128 * GIB)
         .unwrap();
 
     let dev = FileDevice::open(&path).await.unwrap();
@@ -210,7 +211,7 @@ async fn journal_extent_block_is_checksummed_at(block_size: u32) {
     let header = ExtentHeader::decode(&journal.block).unwrap();
     assert_eq!(
         header.depth, 1,
-        "a 64 GiB journal should not have fitted inline; this test proves nothing"
+        "a 1 GiB journal (128 GiB filesystem) should not have fitted inline; this test proves nothing"
     );
 
     // Follow the index to the leaf and check the tail the way e2fsck does.
@@ -275,7 +276,10 @@ async fn fsck_reports_an_extent_block_whose_checksum_does_not_match() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("extent-csum.img");
-    std::fs::File::create(&path).unwrap().set_len(64 * GIB).unwrap();
+    // 128 GiB: a 1 GiB journal, eight 32768-block extents, so a leaf. At
+    // 64 GiB the 512 MiB journal is exactly four and fits in the inode, as
+    // mke2fs lays it out (#65).
+    std::fs::File::create(&path).unwrap().set_len(128 * GIB).unwrap();
 
     let dev = FileDevice::open(&path).await.unwrap();
     format(&dev, &Params::new(Profile::Ext4).zeroed_medium(true))
