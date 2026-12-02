@@ -232,7 +232,9 @@ fn mke2fs_options_are_read_as_mke2fs_reads_them() {
         &["-c", path][..],
         &["-E", "stride=16", path][..],
         &["-J", "device=/dev/sdz", path][..],
-        &["-J", "size=1", path][..],
+        // 1 MiB at 4 KiB blocks is 256, under mke2fs's 1024-block floor
+        // (at this image's default 1 KiB blocks it is exactly 1024, and taken).
+        &["-b", "4096", "-J", "size=1", path][..],
         &["-e", "panic", path][..],
         &["-r", "0", path][..],
         &["-m", "60", path][..],

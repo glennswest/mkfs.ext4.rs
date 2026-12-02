@@ -68,12 +68,6 @@ struct Run {
     len: u64,
 }
 
-impl Run {
-    fn contains(&self, block: u64) -> bool {
-        block >= self.start && block < self.start + self.len
-    }
-}
-
 /// Everything decided before a byte is written.
 struct Plan {
     geom: Geometry,
