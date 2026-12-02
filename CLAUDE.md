@@ -568,11 +568,24 @@ to point at, not an open-ended guess about feature flags.
       aaf0bbb, eb9b03f, 8ae44d4, a957955, 7669ade, 2e76613; the rest filed
       as #66–#81. Breaking: 6.0.0 (CHANGELOG). Owner, 12-02: RouterOS and
       lwext4 are out of every analysis; compatibility is Linux's
-      mke2fs/e2fsck/kernel and stormkernel's ext4. Review on Fable next,
-      then the one build and VM run; their findings start batch 2.
+      mke2fs/e2fsck/kernel and stormkernel's ext4. Review on Fable next;
+      its findings start batch 2.
+      **Done 2026-12-02.** The build found four things, one commit each
+      (#82 a test's -J size=1 at 1 KiB blocks, 77cc044; #83 two tests
+      assuming pre-#65 journal extents, 014b888; #84 the #12 cluster check
+      refused stormblock's bare superblock, 46c8800; #85 clippy, 53d0e1a).
+      sc-build on 53d0e1a: 269 lib tests, every suite, doc tests, clippy
+      `-D warnings` both feature sets; the differential suites against the
+      host's e2fsprogs 1.47.3 and again against a pinned 1.47.4
+      (`tests/e2fsprogs/build.sh`, `-V` checked, no skips); `formatscale
+      256 --check` 0 problems (fsck 88.5 s, +255.9 MiB), `1024
+      --cluster-size 65536 --check` 0 problems, `1024 --cluster-size
+      262144` formatted. VM run f582e7b8b4 (kernel 7.3.6, e2fsck 1.47.4):
+      `VERIFY PASS`, fourteen configurations incl. two bigalloc, and the
+      guard, checksum, orphan, xattr and kernel fast-commit replay cases.
 
-Open (2026-12-02): #63 (until the build), #21 and #28 (close after the
-build), #66–#81 (audit findings, batch 2).
+Open (2026-12-02): #66–#81 (audit findings, batch 2), and the Fable
+review's findings when they come.
 Unreleased since v5.1.1: #58, #29, #23, #32, #37, #18, #62, #21, #12, #64,
 #65, #28 and the #63 audit fixes (CHANGELOG).
 
@@ -612,7 +625,8 @@ write proves the second. Passed on nanatest1, run 660773170b (kernel 7.2.8,
 e2fsprogs 1.47.3, 69c45e4). Before the twelve, `init.sh` now also runs the
 mounted-target guard (#55), superblock checksum repair (#58), orphan file
 block repair (#32) and a kernel-shared xattr block (#35) on disposable loop
-devices; last passed as run ee066b9b3a (kernel 7.3.6, 7981d7b). `tests/verify-on-linux.sh` (ssh + root on its
+devices; plus kernel fast-commit replay (#21) and two bigalloc cases
+(#12). Last passed as run f582e7b8b4 (kernel 7.3.6, e2fsck 1.47.4, 53d0e1a). `tests/verify-on-linux.sh` (ssh + root on its
 host) is the older form, and sessions do not run it.
 
 ## Conventions
