@@ -1518,7 +1518,18 @@ fn build_superblock(plan: &Plan, free_blocks: u64, free_inodes: u32) -> Superblo
         mount_opts: [0; 64],
         usr_quota_inum: 0,
         grp_quota_inum: 0,
-        overhead_clusters: 0,
+        // mke2fs 1.47 records the clusters its metadata and journal hold
+        // (`ext2fs_count_used_clusters` before the root directory, then the
+        // journal and fast-commit blocks): block 0 of a 1 KiB filesystem,
+        // every superblock / descriptor / reserved descriptor block, the
+        // bitmaps, the inode tables and the journal. 1332 at 4 MiB with
+        // fast_commit, 9499 for the 64 MiB golden (#62). Past 32 bits it is
+        // left 0, which the kernel computes for itself (mke2fs's behaviour
+        // there is not verified).
+        overhead_clusters: u32::try_from(
+            g.first_data_block as u64 + g.overhead_blocks() + plan.journal_blocks as u64,
+        )
+        .unwrap_or(0),
         backup_bgs: g.backup_bgs(),
         encrypt_algos: [0; 4],
         encrypt_pw_salt: [0; 16],

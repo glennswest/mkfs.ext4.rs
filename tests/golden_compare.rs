@@ -199,3 +199,22 @@ async fn the_comparison_notices_a_real_difference() {
         "a 1 KiB and a 4 KiB filesystem must not compare equal"
     );
 }
+
+/// `s_overhead_clusters`, which mke2fs 1.47 records and `compare` calls
+/// incidental, equals every golden's (#62: it used to be written 0).
+#[tokio::test]
+async fn overhead_clusters_match_every_golden() {
+    for case in cases() {
+        let reference = golden(case.name);
+        let ours = MemDevice::new(case.size);
+        format(&ours, &(case.params)()).await.unwrap();
+        let a = Filesystem::open(&reference).await.unwrap();
+        let b = Filesystem::open(&ours).await.unwrap();
+        assert_eq!(
+            a.superblock().overhead_clusters,
+            b.superblock().overhead_clusters,
+            "{}",
+            case.name
+        );
+    }
+}

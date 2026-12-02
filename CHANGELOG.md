@@ -51,7 +51,11 @@
   groups) leaves a flex-size gap between its block bitmap, inode bitmap and
   inode table, as `ext2fs_allocate_group_table`'s `table_offset` does (4 MiB
   at 1 KiB blocks: 34, 50, 66, not 34, 35, 36). Found by the fast_commit
-  comparison; pinned to `mke2fs` at 4 and 133 MiB (#62).
+  comparison; pinned to `mke2fs` at 4 and 133 MiB. With that gap the
+  resize inode's double indirect block is placed from `mke2fs`'s goal
+  (past group 0's unpacked tables), and `s_overhead_clusters` is written as
+  `mke2fs` 1.47 writes it (metadata plus journal; it was 0), checked against
+  every golden (#62).
 - **test(vm):** an xattr block the kernel shares between four inodes, then
   two, checks clean in `e2fsck` and `fsck-ext4`; `mke2fs -d` 1.47.3 does not
   share blocks (#35).
