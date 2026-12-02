@@ -11,12 +11,17 @@
 //! cargo run --release --example formatscale -- 256   # TiB
 //! ```
 //!
+//! `--features SPEC` passes `mke2fs -O` syntax on (`meta_bg,^resize_inode`
+//! for #30). Besides the bytes stored, the bytes handed to `write_at` are
+//! counted: what the device was asked to write.
+//!
 //! `--check` after the size runs a forced check (`e2fsck -fn`) of the result
 //! and exits non-zero unless it is clean (#9), then prints the peak RSS again:
 //! the check's block map is held as runs of used blocks (#11), so its share is
 //! the growth over the format's peak.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -28,6 +33,7 @@ const PAGE: u64 = 4096;
 struct SparseDevice {
     size: u64,
     pages: Mutex<HashMap<u64, Box<[u8]>>>,
+    written: AtomicU64,
 }
 
 impl SparseDevice {
@@ -59,6 +65,7 @@ impl BlockDevice for SparseDevice {
     }
 
     async fn write_at(&self, offset: u64, buf: &[u8]) -> mkfs_ext4::Result<()> {
+        self.written.fetch_add(buf.len() as u64, Ordering::Relaxed);
         let mut pages = self.pages.lock().unwrap();
         let mut done = 0usize;
         while done < buf.len() {
@@ -126,18 +133,27 @@ fn vm_hwm_kib() -> u64 {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let check = std::env::args().nth(2).as_deref() == Some("--check");
-    let tib: u64 = std::env::args()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("usage: formatscale TIB"))?
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let check = args.iter().any(|a| a == "--check");
+    let features = args
+        .iter()
+        .position(|a| a == "--features")
+        .and_then(|i| args.get(i + 1).cloned());
+    let tib: u64 = args
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("usage: formatscale TIB [--check] [--features SPEC]"))?
         .parse()?;
     let dev = SparseDevice {
         size: tib << 40,
         pages: Mutex::new(HashMap::new()),
+        written: AtomicU64::new(0),
     };
-    let params = Params::new(Profile::Ext4)
+    let mut params = Params::new(Profile::Ext4)
         .lazy_itable_init(true)
         .zeroed_medium(true);
+    if let Some(spec) = &features {
+        params = params.features(spec.clone());
+    }
 
     let started = Instant::now();
     let report = format(&dev, &params).await?;
@@ -145,12 +161,15 @@ async fn main() -> anyhow::Result<()> {
 
     let stored = dev.stored_bytes();
     let hwm = vm_hwm_kib() * 1024;
+    let written = dev.written.load(Ordering::Relaxed);
     println!(
-        "{tib} TiB: {} groups, {} inodes ({} per group), {:.1} s, stored {:.1} MiB, peak RSS {:.1} MiB, RSS - stored {:.1} MiB",
+        "{tib} TiB{}: {} groups, {} inodes ({} per group), {:.1} s, written {} bytes, stored {:.1} MiB, peak RSS {:.1} MiB, RSS - stored {:.1} MiB",
+        features.as_deref().map(|f| format!(" -O {f}")).unwrap_or_default(),
         report.group_count,
         report.inodes_count,
         report.inodes_count / report.group_count,
         secs,
+        written,
         stored as f64 / (1 << 20) as f64,
         hwm as f64 / (1 << 20) as f64,
         hwm.saturating_sub(stored) as f64 / (1 << 20) as f64,
