@@ -1272,7 +1272,8 @@ mod tests {
         const GIB: u64 = 1024 * MIB;
         // (size, -C, blocks, inodes, reserved, rsv GDT, clusters/group,
         //  groups, metadata clusters, group 0 (bb, ib, it))
-        let cases: [(u64, Option<u32>, u64, u32, u64, u16, u32, u32, u64, (u64, u64, u64)); 6] = [
+        type Case = (u64, Option<u32>, u64, u32, u64, u16, u32, u32, u64, (u64, u64, u64));
+        let cases: [Case; 6] = [
             (GIB, None, 262_144, 16_384, 13_107, 7, 32_768, 1, 579 - 512, (9, 25, 41)),
             (GIB, Some(16_384), 262_144, 65_536, 13_107, 31, 32_768, 2, 3091 - 2048, (33, 35, 37)),
             (8 * GIB, None, 2_097_152, 131_072, 104_857, 63, 32_768, 4, 1551 - 1024, (65, 69, 73)),
