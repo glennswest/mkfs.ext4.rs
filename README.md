@@ -53,14 +53,30 @@ let kernel = fs.read_file(&dev, "/vmlinuz")?;
 ### Command line
 
 `cargo install --git https://github.com/glennswest/mkfs.ext4.rs --tag v5.1.1`
-builds `mkfs-ext4` and `fsck-ext4`. Rust does not allow a `.` in a binary name,
+builds `mkfs-ext4` and `fsck-ext4` (Rust 1.85 or later). Rust does not allow a `.` in a binary name,
 so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
 `mkfs.ext4` and `fsck.ext4`.
 
 - `mkfs-ext4 [options] DEVICE [BLOCKS]`: `BLOCKS` is the filesystem's size
   as `mke2fs` reads it — blocks of the `-b` size (1 KiB without `-b`), or
-  with a `s`/`K`/`M`/`G`/`T` suffix — no larger than the device; the bytes
-  past it are not touched. Defaults to the whole device. `-t ext2|ext3|ext4` (default
+  with a `s`/`K`/`M`/`G`/`T` suffix, decimal or `0x` — no larger than a block
+  device; the bytes past it are not touched. Defaults to the whole device,
+  rounded down to whole pages as `mke2fs` rounds it. A regular file that
+  does not exist is created at `BLOCKS` (`Creating regular file`), and one
+  shorter than `BLOCKS` is grown; without `BLOCKS` a missing file is
+  refused. Options are read as `mke2fs` reads them (#63): `-b` and `-i` take
+  `k`/`m`/`g` suffixes, `-O` may be repeated and its list is read as e2p
+  reads it (any case, `+`/`-`/`^`, `none`/`clear`, blanks as separators),
+  `-T` takes `mke2fs.conf`'s usage types (`small`, `floppy`, `big`, `huge`,
+  `news`, `largefile`, `largefile4`, `hurd`), `-j` adds the default journal,
+  `-J size=MiB` or `-J BLOCKS` sizes it (bounded as `mke2fs` bounds it),
+  `-E` takes `lazy_itable_init`, `lazy_journal_init`,
+  `assume_storage_prezeroed`, `discard`/`nodiscard`, `first_meta_bg`,
+  `mmp_update_interval` and `hash_seed`; `-F`, `-v`, `-D` and `-K` are
+  accepted, `-e continue` and `-r 1` too; `-c`, `-l`, `-d`, `-M`, `-o`, `-S`
+  and `-z` are refused by name. A usage error exits 1, as `mke2fs`.
+  `--e2fsprogs 1.47.3` reproduces that release's output (the default is
+  1.47.4; they differ in the orphan file's size). `-t ext2|ext3|ext4` (default
   `ext4`), `-b` block size, `--sector-size`, `-I` inode size, `-N` inode
   count, `-i` bytes per inode, `-m` reserved percent (default 5), `-L` label,
   `-U` UUID, `-O` features in `mke2fs -O` syntax (`^feature` clears a
@@ -72,7 +88,9 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   without `metadata_csum` or `uninit_bg` that is the whole table), `--zeroed-medium`
   (the device already reads back as zeros, so the inode tables and journal
   body are not written), `--mkfs-time` for reproducible images,
-  `--mmp-update-interval` (implies `-O mmp`), `-n` dry run and `-q` quiet.
+  `--mmp-update-interval` (implies `-O mmp`), `-n` dry run (opens the target
+  read-only, or not at all for a file that does not exist yet) and `-q`
+  quiet.
   On Linux, a real format holds an exclusive open of a block target; a mounted
   or otherwise claimed block device is refused before any write. A missing or
   inaccessible target is refused as well. `-n` only reads the target.
@@ -106,7 +124,8 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
 
   Before anything else, a check that may write (`-y`, `-p`) does what
   `e2fsck` does first: it **replays the journal** (`DEVICE: recovering
-  journal: …`) — every JBD2 tag layout, revokes, csum v2/v3 — and **releases
+  journal: …`) — every JBD2 tag layout, revokes, csum v2/v3, then the
+  fast-commit log after it as `e2fsck`'s `ext4_fc_replay` does (#21) — and **releases
   orphan inodes** from the `s_last_orphan` chain and the orphan file
   (`DEVICE: Clearing orphaned inode N (uid=…, gid=…, mode=…, size=…)`, or
   `Truncating` for one still linked). Neither counts as a correction, so on
@@ -115,8 +134,8 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   (the kernel refuses to mount it) is reported, and `-y` rewrites it empty
   (#32); `-p` stops on it. `-n` skips the replay with
   `e2fsck`'s warning and checks the metadata as it stands. A journal that
-  needs recovery but cannot be replayed here — external, `fast_commit`, or a
-  journal superblock this checker does not understand — is an error, and
+  needs recovery but cannot be replayed here — external, or a journal
+  superblock this checker does not understand — is an error, and
   then nothing is written at all, since the kernel's replay at the next mount
   would undo any repair; mount and unmount it, or use `e2fsck`. A
   repairing check records itself the way `e2fsck` does (`s_state`,
@@ -133,7 +152,9 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   `-y` (`e2fsck`'s "Only one of the options -p/-a, -n or -y may be
   specified."), 16 usage error. `e2fsck`'s flags this checker cannot honour —
   `-b`, `-B`, `-c`, `-D`, `-E`, `-j`, `-k`, `-l`, `-L` and `-z` — are refused
-  by name with 16; none is accepted and ignored. An unknown flag or a missing
+  by name with 16. `-r`, `-d`, `-F`, `-I` and `-P` are accepted and change
+  nothing here, as they change nothing `e2fsck` writes. `-n` opens the target
+  read-only. An unknown flag or a missing
   device is 16 as well, never 2 (to an `e2fsck` caller, "errors corrected,
   reboot").
 

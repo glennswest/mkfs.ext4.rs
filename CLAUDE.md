@@ -6,6 +6,7 @@ output by a comparison tool, with the e2fsprogs source consulted at the
 specific points where the two differ.
 
 - **Crate:** `mkfs-ext4` (lib `mkfs_ext4`)
+- **MSRV:** 1.85 (clap 4.6), `rust-version` in `Cargo.toml`.
 - **Version:** 5.1.1 — see `Cargo.toml` (single version location). Tag
   `v5.1.1` carries the #43–#48 and #55 fixes (2026-11-29). Tag
   `v5.1.0` is the #41 / #42 review fixes (2026-11-21), `v5.0.0` the #40 MMP lease fix (2026-11-20), `v4.1.3` the #33 fix, `v4.1.2` the #25 fix (both 2026-11-07); `v4.1.1`
@@ -553,10 +554,27 @@ to point at, not an open-ended guess about feature flags.
       lib tests (the new one among the 8 `read::tests`), every suite, clippy
       `-D warnings` on both feature sets. Unreleased (CHANGELOG).
 
-Open (2026-12-02): #22 (P3: decision on the #30 numbers), #28 (P3: e2fsprogs 1.47.4 reference; the build VMs carry 1.47.3), #21
-(P3: fast_commit replay; the formatter half is done), #12 (P3: bigalloc).
-Unreleased since v5.1.1: #58, #29, #23, #32, #37, #18, #62, #21's formatter
-half (CHANGELOG).
+- [x] Issue #63 (P1): batch 1 under the new workflow (owner, 2026-12-02):
+      every open issue to production code, a full audit against e2fsprogs,
+      then one build. Code a671ba3..HEAD, no build during the batch:
+      #64 (0590e31) reserved blocks from the device's count; #12 bigalloc
+      (0590e31, 342a6f3, a3f0856, 1f66283, 98fb358; 1 KiB-block bigalloc
+      refused); #65 (a3f0856, e97be8c, bc3454a) journal extents as
+      `ext2fs_fallocate`; #21 part 2 (c41a010) fast-commit replay; #28
+      (fb7769a) `Params::e2fsprogs`, 1.47.4 default, `tests/e2fsprogs/
+      build.sh` pins it for the differential tests; #22 closed by the owner
+      (option 1, keep the default layout). Audit (five passes: CLI/API,
+      fsck, fs/read, formatter, journal/orphan/MMP): fixed in 7e94c38,
+      aaf0bbb, eb9b03f, 8ae44d4, a957955, 7669ade, 2e76613; the rest filed
+      as #66–#81. Breaking: 6.0.0 (CHANGELOG). Owner, 12-02: RouterOS and
+      lwext4 are out of every analysis; compatibility is Linux's
+      mke2fs/e2fsck/kernel and stormkernel's ext4. Review on Fable next,
+      then the one build and VM run; their findings start batch 2.
+
+Open (2026-12-02): #63 (until the build), #21 and #28 (close after the
+build), #66–#81 (audit findings, batch 2).
+Unreleased since v5.1.1: #58, #29, #23, #32, #37, #18, #62, #21, #12, #64,
+#65, #28 and the #63 audit fixes (CHANGELOG).
 
 ## Features
 

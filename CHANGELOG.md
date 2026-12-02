@@ -3,6 +3,140 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+### 2026-12-02 — batch 1 (#63)
+
+**Breaking** (the next release is 6.0.0): `recovery::recover` takes
+`&mut Filesystem`; `Recovery` gains `fast_commit_records` and `Params`
+gains `cluster_size`, `e2fsprogs` and `usage_types` (struct literals without
+`..Default::default()` no longer compile); `format::default_orphan_file_blocks`
+takes the block size, cluster ratio and release; `JournalSize` gains
+`Megabytes`; `orphan::BadOrphanBlock` gains `Dirty`; `DirEntry::rec_len` is
+`u32` (a whole 64 KiB block); the feature names `largedir`, `exclude_bitmap`
+and `snapshot` are gone for e2p's `large_dir` and `snapshot_bitmap`; MSRV
+is 1.85 (clap 4.6). Additive: `BlockDevice::read_uncached` (default
+`read_at`), `FileDevice::open_read_only`, `params::is_usage_type`,
+`params::profile_defaults`.
+
+- **feat(format, fsck):** `-O bigalloc` and `-C` / `Params::cluster_size`.
+  Geometry follows `ext2fs_initialize` (clusters per group, `-g` in
+  clusters, `mke2fs`'s refusals), allocation is in clusters, and the
+  journal and orphan file are rounded to clusters. fsck checks the bitmaps
+  and `i_blocks` in clusters, finds a cluster two inodes share, and releases
+  orphans in whole clusters. `tests/bigalloc_e2fsprogs.rs` compares six sizes
+  and cluster sizes with `mke2fs`, and there are two VM cases. 1 KiB-block
+  bigalloc is refused (#12).
+- **fix(layout):** reserved blocks are taken from the device's block count
+  before `ext2fs_initialize` trims a short last group, as it does (129 MiB
+  at 4 KiB blocks: 1596, was 1651). Pinned to `mke2fs -n` at 15 sizes (#64).
+- **fix(format):** journal extents are allocated as `ext2fs_fallocate`
+  makes them: 32768-block extents, the extent leaf taken when the fifth is
+  inserted, one cluster before the first, and the split root keeps its old
+  extents in `i_block` slots 1–3. Compared with `debugfs` at 64 and 200 GiB
+  (#65).
+- **feat(fsck):** fast commits are replayed after the log, as `e2fsck`'s
+  `ext4_fc_replay`. Range additions and deletions go through the inode's
+  extent list into a rebuilt tree, split as libext2fs splits it. Inodes are
+  spliced around `i_block` and their `i_blocks` recounted. Names are created
+  and removed through `ext2fs_link` / `ext2fs_unlink` for linear and indexed
+  directories, with leaf split, tree growth and directory growth. Then the
+  summary counts, bitmaps and descriptor flags are written and the state is
+  put back. A failed fast commit leaves `ERROR_FS | FC_REPLAY`, and the full
+  check runs. Two places deliberately differ from `e2fsck` 1.47.3, which
+  loses data at both: a symlink's creation is linked, and the log wraps
+  before the fast-commit area, at the kernel's `j_last`. Tests: scan
+  cases, replay, failure state, the feature gate, a byte differential
+  against `e2fsck -fy`, and a VM case replaying the kernel's own fast commits
+  (#21).
+- **feat(params):** `Params::e2fsprogs` / `mkfs-ext4 --e2fsprogs` picks the
+  release whose `mke2fs` output to reproduce: 1.47.4 (the default) or 1.47.3.
+  The only difference is the orphan file's default size: 1.47.4 sizes it by
+  the block size, and from 2Mi blocks an unparenthesised macro makes it two
+  blocks. `E2fsprogs::parse` reads a `-V` line. The goldens are compared as
+  1.47.3, and the differential tests format for the host's release.
+  `tests/e2fsprogs/build.sh` builds a pinned 1.47.4 for them, and
+  `build-image.sh` takes its `e2fsck` with `E2FSPROGS=DIR` (#28).
+- **fix(format):** the default orphan file is rounded up to whole clusters, as
+  `mke2fs` rounds it (3 GiB with 1 MiB clusters: 256 blocks, was 192) (#12).
+
+#### The audit (#63)
+
+Every source file was read against e2fsprogs 1.47.3/1.47.4 by five passes
+(CLI/API, fsck, fs/read/structs, formatter, journal/orphan/MMP/fast
+commit). What was fixed is below; what was not is filed as #66–#81.
+
+- **fix(cli):** `mkfs-ext4` reads options as `mke2fs` does: `-b`/`-i`/
+  `BLOCKS` with `k/m/g/t` suffixes and `0x` numbers (`strtoull`), `-O`
+  repeated, `-T` usage types from `mke2fs.conf`'s table, `-j`, `-J size=`
+  (MiB) and a bare `-J` block count, `-E` (lazy_itable_init,
+  lazy_journal_init, assume_storage_prezeroed, discard, first_meta_bg,
+  mmp_update_interval, hash_seed), `-F -v -D -K` accepted, `-e continue`,
+  `-r 1`; `-c -l -d -M -o -S -z` refused by name. Usage errors exit 1. A
+  missing image file with a size is created and a short one grown; without
+  a size it is refused. `-n` opens read-only, or not at all for a file that
+  does not exist. A size from the device is rounded down to whole pages.
+  `-m` outside 0–50 is refused; a requested journal over the filesystem's
+  half or outside 1024–10,240,000 blocks is refused before anything is
+  written. `fsck-ext4` opens read-only unless it may write and accepts
+  `-r -d -F -I -P`.
+- **fix(fsck):** `itable_unused` and INODE_UNINIT no longer hide live
+  inodes: a descriptor that disagrees is `itable-unused-wrong`, a name in a
+  group's unused tail is `entry-in-unused-inodes` and, with `-y`/`-p`, the
+  descriptors are fixed and passes 0–2 run again (`PR_2_INOREF_*`
+  restart); `-y` used to free such files. Reserved inodes' blocks are
+  claimed (quota, boot loader, bad blocks), so `-y` no longer frees them.
+  Pass 2 walks a directory's mapped blocks, not `i_size` (a huge size hung
+  it), and fixes `i_size` (`dir-size-wrong`). Pass 5 never writes a bitmap
+  through a descriptor pointer it does not trust, clears the UNINIT flags
+  when it writes one, and leaves uninit groups' bitmap checksums at 0.
+  `deleted-but-linked` and `i-blocks-wrong` are repaired; directory hard
+  links are found (`dir-hard-link`); link counts past 65,000 are 1 under
+  `dir_nlink` (`dir-link-overflow`); project quota inodes are not orphans.
+- **fix(fs, read, htree):** extent walks bound the depth and refuse a
+  child at the wrong level (a self-referencing index exhausted memory);
+  htree `count` past `limit` is corruption, not a panic; indexed lookup
+  falls back to the linear scan for casefold, unknown hash versions,
+  two-level trees and a hash run that crosses an interior node. An
+  uninitialised block bitmap is synthesised with the group's own metadata,
+  and only when the descriptor checksum vouches for the flag. The `no_std`
+  reader bounds `read_inode`, reads directories by mapped blocks and
+  skips unwritten extents.
+- **fix(format):** past 2^32 − 1 blocks a 64bit filesystem has no resize
+  inode (16 TiB to the meta_bg point carried one with no reserved blocks).
+  Uninit groups' bitmap checksums are 0. Reserved inodes are written as
+  `mke2fs` writes them (checked against all seven goldens): 3–6, 9, 10 and
+  a journal-less 8 zeroed with `i_extra_isize` 0, inode 1 with three times,
+  7 and 8 with all four. lost+found is at least two blocks. Without
+  flex_bg a group with nothing but its own tables is BLOCK_UNINIT. A
+  resize or journal inode of 2 GiB or more turns on `large_file`. An
+  explicit journal size turns on `has_journal`. 1.47.4 caps the orphan file
+  at 8 MiB. `compare` sees `i_extra_isize`, which times are set, and zero
+  against stamped bitmap checksums.
+- **fix(dirent, features):** a whole 64 KiB directory block's `rec_len` is
+  stored as 65535 and read from 65535 or 0. `-O` lists are read as e2p reads
+  them: e2p's names, any case, `FEATURE_C<n>`, blanks as separators, `+`
+  and `-`, `clear`.
+- **fix(recovery):** a descriptor naming more blocks than the log holds
+  fails the replay instead of indexing past the journal map;
+  `need_check_commit_time` is decided before the commit checksum, and an
+  async commit's bad checksum ends the replay range without an error, as
+  `recovery.c`; journals under 1024 blocks and superblocks claiming two
+  checksum versions are refused.
+- **fix(mmp):** the MMP block is read from the medium
+  (`BlockDevice::read_uncached`): `FileDevice` reads a block device through
+  an `O_DIRECT` handle as `ext2fs_mmp_read` does, and `CachedDevice` writes
+  back and drops its copies first. A cached read showed a host its own
+  claim and hid another's. `s_mmp_block` at the first data block is
+  refused.
+- **fix(orphan, fsck):** orphans are released in `e2fsck`'s order: the next
+  link checked first; a block outside the filesystem or already free stops
+  the release before anything of the inode is freed; the xattr reference is
+  dropped for truncated orphans too, and a bad xattr header stops the
+  release. With ERROR_FS the orphan file is left until after the check,
+  where a block still holding entries is `orphan-file-block-dirty` and
+  `orphan_present` over a clean file is cleared.
+- **fix(fast_commit):** a corrupt leaf in a directory split fails the
+  replay instead of reading past the block.
+
 ### 2026-12-02
 - **fix(fsck):** `-fy` repairs a primary superblock checksum mismatch when a
   checksum-valid backup confirms its identity and layout; without one it
