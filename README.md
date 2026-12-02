@@ -81,7 +81,7 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   preens, as `fsck -A` and `systemd-fsck` run it at boot: it repairs without
   asking what `e2fsck -p` does (`e2fsck`'s `PR_PREEN_OK` problems; here link
   counts, bitmaps, free counts and descriptor checksums), and on anything else it repairs nothing,
-  marks the superblock as having errors, prints `DEVICE: UNEXPECTED
+  marks the superblock as having errors, prints (on stderr) `DEVICE: UNEXPECTED
   INCONSISTENCY; RUN fsck MANUALLY.` and exits 4. As with `e2fsck`, a
   filesystem that is clean and not due for a check is skipped (`DEVICE: clean,
   N/M files, A/B blocks`) unless `-f` is given; `-y` or `-p` alone does not

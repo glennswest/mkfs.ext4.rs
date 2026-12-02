@@ -216,8 +216,9 @@ async fn run(args: &Args) -> i32 {
     }
 
     if report.preen_halted {
-        // e2fsck's preenhalt, word for word.
-        println!(
+        // e2fsck's preenhalt, word for word, and on stderr as e2fsck 1.47.3
+        // prints it (#18).
+        eprintln!(
             "\n\n{}: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.\n\t(i.e., without -a or -p options)",
             args.device
         );

@@ -197,7 +197,7 @@ async fn preen_stops_on_what_needs_a_person_and_exits_4() {
     let out = fsck(&["-fa", "-C", "0", &img]);
     assert_eq!(code(&out), 4, "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
             "{img}: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.\n\t(i.e., without -a or -p options)"
         )),
         "{}",
@@ -397,7 +397,7 @@ async fn the_command_line_matches_real_e2fsck() {
     assert_eq!((code(&ours), code(&theirs)), (4, 4), "ours: {}\ne2fsck: {}", text(&ours), text(&theirs));
     for (out, img) in [(&ours, &ours_img), (&theirs, &theirs_img)] {
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains(&format!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!(
                 "{img}: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.\n\t(i.e., without -a or -p options)"
             )),
             "{}",

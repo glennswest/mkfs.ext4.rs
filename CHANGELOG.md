@@ -35,8 +35,10 @@
 - **fix(fsck):** a bad group descriptor checksum is repaired by `-y` and
   `-p` (restamped by the final flush, its fields unchanged, as `e2fsck`
   1.47.3 leaves it) and marked fixed; `-p` used to halt on it and `-y` to
-  exit 4 after restamping it. `tests/fsck_cli.rs` compares the command line
-  with real `e2fsck` side by side and pins the differences left (#18).
+  exit 4 after restamping it. The preen halt's `UNEXPECTED INCONSISTENCY`
+  lines go to stderr, where `e2fsck` prints them (they were on stdout).
+  `tests/fsck_cli.rs` compares the command line with real `e2fsck` side by
+  side and pins the differences left (#18).
 - **fix(format):** `-O fast_commit` lays out the journal as `mke2fs` does:
   a fast-commit area of the default journal's size over 64 after the log,
   inside the journal inode, `s_maxlen` covering both and `s_num_fc_blks`
