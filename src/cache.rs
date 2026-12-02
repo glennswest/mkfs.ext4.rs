@@ -457,6 +457,23 @@ impl<D: BlockDevice> BlockDevice for CachedDevice<D> {
         self.inner.flush().await
     }
 
+    /// From the medium: the range's dirty bytes are written back first (so
+    /// the medium holds what this host wrote), its cached copies are dropped
+    /// (a later read must not see bytes older than this one), and the read
+    /// goes to the inner device's own uncached read.
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(offset, buf.len() as u64, self.inner.size())?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut cache = self.state.lock().await;
+        let first = offset / self.block_size;
+        let last = (offset + buf.len() as u64 - 1) / self.block_size;
+        let blocks: Vec<u64> = (first..=last).filter(|b| cache.map.contains_key(b)).collect();
+        self.write_back(&mut cache, &blocks, true).await?;
+        self.inner.read_uncached(offset, buf).await
+    }
+
     async fn write_zeroes(&self, offset: u64, len: u64) -> Result<()> {
         check_bounds(offset, len, self.inner.size())?;
         if len == 0 {

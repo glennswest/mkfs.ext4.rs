@@ -61,6 +61,19 @@ pub trait BlockDevice: Send + Sync {
     /// Flush any buffered writes to stable storage.
     async fn flush(&self) -> Result<()>;
 
+    /// Read as [`read_at`](Self::read_at) does, but from the medium itself,
+    /// past any cache between this handle and it: what another host wrote
+    /// since this one last looked. Multiple mount protection reads its block
+    /// this way, as `ext2fs_mmp_read` opens the device `O_DIRECT` "to avoid
+    /// caching of the MMP block by the io_manager or the VM": a cached read
+    /// would show this host its own claim and hide the other's.
+    ///
+    /// The default is `read_at`, right for a device with no cache of its own.
+    /// A device that caches must override it.
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_at(offset, buf).await
+    }
+
     /// Write `len` zero bytes at `offset`.
     ///
     /// The default implementation writes zeroes in chunks. Devices with a
@@ -95,6 +108,10 @@ pub(crate) fn check_bounds(offset: u64, len: u64, size: u64) -> Result<()> {
 /// on a file cursor.
 pub struct FileDevice {
     file: std::fs::File,
+    /// A second, `O_DIRECT` read-only handle on a Linux block device, for
+    /// [`BlockDevice::read_uncached`]. A regular file has none, as
+    /// `ext2fs_mmp_read` uses `O_DIRECT` only on a device.
+    direct: Option<std::fs::File>,
     size: u64,
     sector_size: u32,
 }
@@ -115,8 +132,9 @@ impl FileDevice {
 
     async fn open_mode(path: &Path, write: bool) -> Result<Self> {
         let path = path.to_path_buf();
-        let file = tokio::task::spawn_blocking(move || {
-            std::fs::OpenOptions::new().read(true).write(write).open(path)
+        let (file, direct) = tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new().read(true).write(write).open(&path)?;
+            Ok::<_, io::Error>((file, open_direct(&path)))
         })
         .await
         .map_err(|e| Error::io(0, io::Error::other(e)))?
@@ -126,6 +144,7 @@ impl FileDevice {
         let sector_size = detect_sector_size(&file);
         Ok(Self {
             file,
+            direct,
             size,
             sector_size,
         })
@@ -143,7 +162,7 @@ impl FileDevice {
         let file = tokio::task::spawn_blocking(move || {
             use rustix::fs::{Mode, OFlags};
 
-            rustix::fs::open(&path, OFlags::RDWR | OFlags::EXCL, Mode::empty())
+            let file = rustix::fs::open(&path, OFlags::RDWR | OFlags::EXCL, Mode::empty())
                 .map(std::fs::File::from)
                 .map_err(|e| {
                     if e == rustix::io::Errno::BUSY {
@@ -151,16 +170,20 @@ impl FileDevice {
                     } else {
                         io::Error::from_raw_os_error(e.raw_os_error())
                     }
-                })
+                })?;
+            // Not exclusive: this process already holds the claim.
+            Ok::<_, io::Error>((file, open_direct(&path)))
         })
         .await
         .map_err(|e| Error::io(0, io::Error::other(e)))?
         .map_err(|e| Error::io(0, e))?;
+        let (file, direct) = file;
 
         let size = device_size(&file)?;
         let sector_size = detect_sector_size(&file);
         Ok(Self {
             file,
+            direct,
             size,
             sector_size,
         })
@@ -185,6 +208,7 @@ impl FileDevice {
 
         Ok(Self {
             file,
+            direct: None,
             size,
             sector_size: 512,
         })
@@ -198,6 +222,28 @@ impl FileDevice {
     pub fn with_sector_size(mut self, sector_size: u32) -> Self {
         self.sector_size = sector_size;
         self
+    }
+}
+
+/// An `O_DIRECT` read-only handle on `path` if it is a Linux block device
+/// (`ext2fs_mmp_read`); `None` for anything else, or if the open fails, in
+/// which case uncached reads fall back to the ordinary handle.
+fn open_direct(path: &Path) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::metadata(path).ok()?.file_type().is_block_device() {
+            return None;
+        }
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECT, Mode::empty())
+            .ok()
+            .map(std::fs::File::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -289,6 +335,28 @@ impl BlockDevice for FileDevice {
             }
             Ok(())
         }
+    }
+
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(offset, buf.len() as u64, self.size)?;
+        #[cfg(unix)]
+        {
+        if let Some(direct) = &self.direct {
+            use std::os::unix::fs::FileExt;
+            // O_DIRECT wants the buffer aligned to the logical block: read
+            // into an aligned window of a larger one (no unsafe needed).
+            let align = (self.sector_size as usize).max(4096);
+            let mut raw = vec![0u8; buf.len() + align];
+            let at = raw.as_ptr().align_offset(align);
+            let window = &mut raw[at..at + buf.len()];
+            direct
+                .read_exact_at(window, offset)
+                .map_err(|e| Error::io(offset, e))?;
+            buf.copy_from_slice(window);
+            return Ok(());
+        }
+        }
+        self.read_at(offset, buf).await
     }
 
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
@@ -463,6 +531,11 @@ impl<D: BlockDevice> BlockDevice for Prefix<D> {
         self.inner.read_at(offset, buf).await
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_bounds(offset, buf.len() as u64, self.size)?;
+        self.inner.read_uncached(offset, buf).await
+    }
+
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         check_bounds(offset, buf.len() as u64, self.size)?;
         self.inner.write_at(offset, buf).await
@@ -496,6 +569,10 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &D {
         (**self).read_at(offset, buf).await
     }
 
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_uncached(offset, buf).await
+    }
+
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         (**self).write_at(offset, buf).await
     }
@@ -523,6 +600,10 @@ impl<D: BlockDevice + ?Sized> BlockDevice for std::sync::Arc<D> {
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read_at(offset, buf).await
+    }
+
+    async fn read_uncached(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_uncached(offset, buf).await
     }
 
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {

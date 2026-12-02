@@ -1256,8 +1256,14 @@ fn build_group(plan: &Plan, group: u32) -> Result<GroupState> {
         // not the whole block.
         let bb_len = (g.clusters_per_group as usize).div_ceil(8);
         let ib_len = (g.inodes_per_group as usize).div_ceil(8);
-        desc.block_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &block_bitmap[..bb_len]);
-        desc.inode_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &inode_bitmap[..ib_len]);
+        // `write_bitmaps` skips an uninitialised group's bitmap, checksum
+        // and all: mke2fs leaves both fields 0 there (audit, batch 1).
+        if flags & bg_flags::BLOCK_UNINIT == 0 {
+            desc.block_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &block_bitmap[..bb_len]);
+        }
+        if flags & bg_flags::INODE_UNINIT == 0 {
+            desc.inode_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &inode_bitmap[..ib_len]);
+        }
     }
 
     Ok(GroupState {
@@ -1982,8 +1988,13 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
             .copy_from_slice(&encoded);
     };
 
-    // Inode 1, bad blocks: present and in use, but empty.
-    let bad = Inode::new(inode_size, extra_isize);
+    // Inode 1, bad blocks: present and in use, but empty. `ext2fs_update_
+    // bb_inode` stamps three times on a zeroed inode and writes it with
+    // `ext2fs_write_inode`, which leaves `i_extra_isize` 0 (golden images).
+    let mut bad = Inode::new(inode_size, 0);
+    bad.atime = plan.mkfs_time as u32;
+    bad.ctime = plan.mkfs_time as u32;
+    bad.mtime = plan.mkfs_time as u32;
     write(ino::BAD, &bad);
 
     // Inode 2, the root directory.
@@ -1999,7 +2010,8 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     set_single_block(&mut root, plan.root_block, extents);
     write(ino::ROOT, &root);
 
-    // Inodes 3 to 6 and 9, 10: reserved and empty.
+    // Inodes 3 to 6 and 9, 10: reserved and zeroed, as mke2fs's
+    // `write_reserved_inodes` writes them: `i_extra_isize` 0 too.
     for inum in [
         ino::USR_QUOTA,
         ino::GRP_QUOTA,
@@ -2008,16 +2020,23 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
         ino::EXCLUDE,
         ino::REPLICA,
     ] {
-        let empty = Inode::new(inode_size, extra_isize);
+        let empty = Inode::new(inode_size, 0);
         write(inum, &empty);
     }
 
     // Inode 7, the resize inode: its double-indirect block reaches the
     // reserved group descriptor blocks so the filesystem can grow later.
-    let mut resize = Inode::new(inode_size, extra_isize);
-    resize.mode = mode::IFREG | 0o600;
-    resize.links_count = 1;
+    // Without the feature it is never created and stays zeroed. With it,
+    // `ext2fs_create_resize_inode` sets `i_ctime` and
+    // `ext2fs_write_new_inode` the other three times and `i_extra_isize`.
+    let mut resize = Inode::new(inode_size, 0);
     if let Some(dind) = plan.resize_dind {
+        resize = Inode::new(inode_size, extra_isize);
+        resize.mode = mode::IFREG | 0o600;
+        resize.links_count = 1;
+        resize.atime = plan.mkfs_time as u32;
+        resize.mtime = plan.mkfs_time as u32;
+        resize.crtime = plan.mkfs_time as u32;
         resize.blocks = resize_inode_blocks(g) * sectors_per_cluster;
         // The size is what a file reaching through one double indirect block
         // could address, not what it actually uses.
@@ -2032,8 +2051,12 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     write(ino::RESIZE, &resize);
 
     // Inode 8, the journal.
-    let mut journal_inode = Inode::new(inode_size, extra_isize);
+    // Zeroed without a journal; created through `ext2fs_write_new_inode`
+    // (all four times, `i_extra_isize`) with one.
+    let mut journal_inode = Inode::new(inode_size, 0);
     if let Some(start) = plan.journal_start {
+        journal_inode = Inode::new(inode_size, extra_isize);
+        journal_inode.crtime = plan.mkfs_time as u32;
         journal_inode.mode = mode::IFREG | 0o600;
         journal_inode.links_count = 1;
         let _ = start;

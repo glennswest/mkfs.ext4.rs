@@ -1670,11 +1670,18 @@ impl<'a, D: BlockDevice> Replayer<'a, D> {
         let mut map: Vec<(u32, usize, usize)> = Vec::new(); // (hash, off, size)
         let mut offset = 0usize;
         while offset < bs {
-            let rec = self.rec_len(buf, offset);
-            if rec < 8 {
+            // Each record whole inside the block and its name inside the
+            // record, as `ext2fs_read_dir_block4` has checked the block the
+            // C reaches here with: a corrupt leaf fails the replay, it does
+            // not read past the buffer.
+            if offset + 8 > bs {
                 return fail("directory block is corrupt");
             }
+            let rec = self.rec_len(buf, offset);
             let len = buf[offset + 6] as usize;
+            if rec < 8 || rec % 4 != 0 || rec > bs - offset || 8 + len > rec {
+                return fail("directory block is corrupt");
+            }
             if len > 0 && get_u32(buf, offset) != 0 {
                 let hash = htree::dirhash(alg, &buf[offset + 8..offset + 8 + len], &seed).0;
                 map.push((hash, offset, rec));

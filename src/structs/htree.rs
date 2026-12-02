@@ -715,4 +715,17 @@ mod tests {
         assert_eq!(find(&block, NODE_COUNT_OFFSET, 0x8000).unwrap(), 2);
         assert_eq!(find(&block, NODE_COUNT_OFFSET, u32::MAX).unwrap(), 2);
     }
+
+    /// A count above the node's limit is corruption, not a read past the
+    /// block (audit, batch 1: `lookup` panicked on count 0xffff).
+    #[test]
+    fn a_count_past_the_limit_is_refused() {
+        let mut block = build_root(4096, 12, 2, version::HALF_MD4, 0, true, true);
+        set_count(&mut block, ROOT_COUNT_OFFSET, 0xffff);
+        assert!(find(&block, ROOT_COUNT_OFFSET, u32::MAX).is_err());
+        set_count(&mut block, ROOT_COUNT_OFFSET, 0);
+        assert!(find(&block, ROOT_COUNT_OFFSET, 0).is_err());
+        set_count(&mut block, ROOT_COUNT_OFFSET, 1);
+        assert_eq!(find(&block, ROOT_COUNT_OFFSET, u32::MAX).unwrap(), 0);
+    }
 }

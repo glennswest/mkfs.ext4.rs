@@ -394,9 +394,16 @@ fn next_seq(seq: u32) -> u32 {
     }
 }
 
-/// Read the MMP block.
+/// Read the MMP block, from the medium itself
+/// ([`BlockDevice::read_uncached`]): the fence is only as good as this read
+/// seeing what another host wrote.
 pub async fn read_mmp<D: BlockDevice>(fs: &Filesystem<D>, block: u64) -> Result<Mmp> {
-    let buf = fs.read_block(block).await?;
+    if block >= fs.superblock().blocks_count {
+        return Err(Error::corrupt("mmp block", format!("block {block} is outside the filesystem")));
+    }
+    let bs = fs.block_size() as usize;
+    let mut buf = vec![0u8; bs];
+    fs.device().read_uncached(block * bs as u64, &mut buf).await?;
     if !Mmp::verify_checksum(&buf, fs.has_metadata_csum(), fs.csum_seed()) {
         return Err(Error::corrupt(
             "mmp block",
@@ -436,7 +443,9 @@ pub async fn acquire<D: BlockDevice>(
 ) -> Result<std::result::Result<MmpLease, MmpRefusal>> {
     let sb = fs.superblock();
     let block = sb.mmp_block;
-    if block < sb.first_data_block as u64 || block >= sb.blocks_count {
+    // `ext2fs_mmp_read`: EXT2_ET_MMP_BAD_BLOCK at or below the first data
+    // block, as well as past the end.
+    if block <= sb.first_data_block as u64 || block >= sb.blocks_count {
         return Err(Error::invalid(format!(
             "s_mmp_block is {block}, outside the filesystem"
         )));

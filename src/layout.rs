@@ -93,7 +93,7 @@ pub struct Geometry {
 impl Geometry {
     /// Compute the geometry for a device of `size_bytes`.
     pub fn compute(size_bytes: u64, params: &Params) -> Result<Self> {
-        let features = params
+        let mut features = params
             .resolve_features()
             .map_err(Error::IncompatibleFeatures)?;
 
@@ -243,6 +243,15 @@ impl Geometry {
         // masks it); the inode count above was asked of the device's, as
         // `mke2fs` asks it.
         let device_blocks = blocks_count;
+        // mke2fs: past 2^32 − 1 blocks a 64bit filesystem has no resize inode
+        // (its double-indirect map cannot address the reserved blocks), the
+        // feature cleared before `ext2fs_initialize` sizes anything. Kept, it
+        // was a resize inode with no blocks, which e2fsck calls invalid.
+        if device_blocks > u32::MAX as u64
+            && features.incompat.contains(IncompatFeatures::SIXTY_FOUR_BIT)
+        {
+            features.compat.remove(CompatFeatures::RESIZE_INODE);
+        }
         let cluster_mask = (1u64 << cluster_bits) - 1;
         blocks_count &= !cluster_mask;
 
@@ -394,7 +403,6 @@ impl Geometry {
         // group, kept in that meta group rather than copied whole into every
         // superblock backup. The resize inode goes with it, since there is no
         // longer a contiguous table for reserved blocks to extend.
-        let mut features = features;
         let mut reserved_gdt = reserved_gdt;
         let mut meta_bg = features.incompat.contains(IncompatFeatures::META_BG);
         if reserved_gdt as u32 + desc_blocks > blocks_per_group * 3 / 4 {
@@ -1425,13 +1433,18 @@ mod tests {
         const TIB: u64 = 1024 * 1024 * MIB;
         let params = Params::new(Profile::Ext4).no_journal();
 
-        // Below the threshold, the classic contiguous table. Reserved GDT
-        // blocks are already zero at this size — they exist to let the
-        // filesystem grow a thousandfold, and 128 TiB is past the 2^32-block
-        // ceiling that growth would have to stay under.
+        // Below the threshold, the classic contiguous table. Past 2^32 − 1
+        // blocks there is no resize inode at all (mke2fs clears it for a
+        // 64bit filesystem that large), and none reserved (audit, batch 1).
         let small = Geometry::compute(128 * TIB, &params).unwrap();
         assert!(!small.meta_bg);
-        assert!(small.features.compat.contains(CompatFeatures::RESIZE_INODE));
+        assert!(!small.features.compat.contains(CompatFeatures::RESIZE_INODE));
+        assert_eq!(small.reserved_gdt_blocks, 0);
+        // At 2^32 blocks exactly it goes; one block short of that it stays.
+        let at = Geometry::compute(16 * TIB, &params).unwrap();
+        assert!(!at.features.compat.contains(CompatFeatures::RESIZE_INODE));
+        let below = Geometry::compute(16 * TIB - 4096, &params).unwrap();
+        assert!(below.features.compat.contains(CompatFeatures::RESIZE_INODE));
 
         // A more ordinary size does reserve them.
         let ordinary = Geometry::compute(64 * MIB, &params).unwrap();

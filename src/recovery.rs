@@ -93,8 +93,11 @@ const KNOWN_INCOMPAT: u32 = jbd2_incompat::REVOKE
     | jbd2_incompat::CSUM_V3
     | jbd2_incompat::FAST_COMMIT;
 
-/// `JBD2_MIN_JOURNAL_BLOCKS`: the log a fast-commit area must leave.
+/// `JBD2_MIN_JOURNAL_BLOCKS`: the smallest journal, and the log a
+/// fast-commit area must leave.
 const MIN_JOURNAL_BLOCKS: u32 = 1024;
+/// `JBD2_FEATURE_COMPAT_CHECKSUM`: v1 commit-block checksums.
+const JBD2_COMPAT_CHECKSUM: u32 = 0x0000_0001;
 
 /// Bytes of `journal_header_t`.
 const HEADER_LEN: usize = 12;
@@ -390,6 +393,22 @@ impl Journal {
                 header.maxlen
             ))));
         }
+        // e2fsck_get_journal: EXT2_ET_JOURNAL_TOO_SMALL below
+        // JBD2_MIN_JOURNAL_BLOCKS; e2fsck_journal_load: a superblock that
+        // claims both checksum versions, or v1 commit checksums with either,
+        // is EXT2_ET_CORRUPT_JOURNAL_SB.
+        if blocks < MIN_JOURNAL_BLOCKS as u64 {
+            return Ok(Err(Unreplayable(format!(
+                "the journal is {blocks} blocks, fewer than {MIN_JOURNAL_BLOCKS}"
+            ))));
+        }
+        if (header.has(jbd2_incompat::CSUM_V2) && header.has(jbd2_incompat::CSUM_V3))
+            || (header.csum_v2_or_v3() && header.feature_compat & JBD2_COMPAT_CHECKSUM != 0)
+        {
+            return Ok(Err(Unreplayable(
+                "journal superblock claims more than one checksum version".into(),
+            )));
+        }
         if header.first == 0 || header.first >= header.maxlen {
             return Ok(Err(Unreplayable(format!(
                 "journal first block {} is outside 1..{}",
@@ -449,8 +468,23 @@ impl Journal {
         }
     }
 
-    async fn read<D: BlockDevice>(&self, fs: &Filesystem<D>, block: u32) -> Result<Vec<u8>> {
-        fs.read_block(self.map[block as usize]).await
+    /// `jread`: a journal block, or the pass's failure when the block is
+    /// past `s_maxlen` (-EFSCORRUPTED). `wrap` subtracts the log's length
+    /// once, as `wrap()` in recovery.c does, so a descriptor claiming more
+    /// tags than the log holds lands past the end; that fails the recovery,
+    /// it does not index past the map.
+    async fn read<D: BlockDevice>(
+        &self,
+        fs: &Filesystem<D>,
+        block: u32,
+    ) -> Result<core::result::Result<Vec<u8>, String>> {
+        match self.map.get(block as usize) {
+            Some(&physical) => Ok(Ok(fs.read_block(physical).await?)),
+            None => Ok(Err(format!(
+                "journal block {block} is past the end of the journal ({} blocks)",
+                self.map.len()
+            ))),
+        }
     }
 
     /// The fast-commit area's blocks, when it is to be read.
@@ -477,7 +511,10 @@ impl Journal {
             if block as usize >= self.map.len() {
                 return Ok(Err("fast commit area runs past the end of the journal".into()));
             }
-            let buf = self.read(fs, block).await?;
+            let buf = match self.read(fs, block).await? {
+                Ok(b) => b,
+                Err(e) => return Ok(Err(e)),
+            };
             match scan.block(&buf, block - first, end) {
                 Step::Continue => {}
                 Step::Stop => break,
@@ -504,7 +541,10 @@ impl Journal {
                 past_end = true;
                 break;
             }
-            bufs.push(self.read(fs, block).await?);
+            match self.read(fs, block).await? {
+                Ok(b) => bufs.push(b),
+                Err(e) => return Ok(Err(e)),
+            }
         }
         let mut replayer = Replayer::new(fs, num_tags);
         let mut outcome = Ok(());
@@ -627,9 +667,13 @@ impl Journal {
         let mut next_block = self.header.start;
         let mut last_commit_time = 0u64;
         let mut need_check_commit_time = false;
+        let mut end_transaction: Option<u32> = None;
         // Bounded by the log: a scan that has read every block once is done.
         for _ in 0..self.last {
-            let buf = self.read(fs, next_block).await?;
+            let buf = match self.read(fs, next_block).await? {
+                Ok(b) => b,
+                Err(e) => return Ok(Err(e)),
+            };
             next_block = self.wrap(next_block + 1);
             if get_u32_be(&buf, 0) != JBD2_MAGIC || get_u32_be(&buf, 8) != next_commit {
                 break;
@@ -647,19 +691,10 @@ impl Journal {
                     let commit_time = u64::from_be_bytes(
                         buf[COMMIT_SEC..COMMIT_SEC + 8].try_into().unwrap(),
                     );
-                    if !self.commit_ok(&buf) {
-                        if commit_time < last_commit_time {
-                            // An older journal's leftovers, not a torn commit.
-                            break;
-                        }
-                        recovery.errors.push(format!(
-                            "journal transaction {next_commit} was corrupt, replay was aborted"
-                        ));
-                        if !self.header.has(jbd2_incompat::ASYNC_COMMIT) {
-                            recovery.errno = -22; // -EINVAL, as e2fsck records it
-                        }
-                        return Ok(Ok(next_commit));
-                    }
+                    // recovery.c decides an earlier bad descriptor or revoke
+                    // tail first, before it looks at this commit's own
+                    // checksum (audit): a later commit settles it, a stale
+                    // one ends the scan.
                     if need_check_commit_time {
                         if commit_time >= last_commit_time {
                             return Ok(Err(format!(
@@ -668,6 +703,24 @@ impl Journal {
                         }
                         // Stale data from an earlier use of the journal.
                         break;
+                    }
+                    if !self.commit_ok(&buf) {
+                        if commit_time < last_commit_time {
+                            // An older journal's leftovers, not a torn commit.
+                            break;
+                        }
+                        if self.header.has(jbd2_incompat::ASYNC_COMMIT) {
+                            // `info->end_transaction` is set, the scan goes
+                            // on, and no error is recorded: an async commit
+                            // may be torn without the journal being corrupt.
+                            end_transaction.get_or_insert(next_commit);
+                        } else {
+                            recovery.errors.push(format!(
+                                "journal transaction {next_commit} was corrupt, replay was aborted"
+                            ));
+                            recovery.errno = -22; // -EINVAL, as e2fsck records it
+                            return Ok(Ok(next_commit));
+                        }
                     }
                     last_commit_time = commit_time;
                     next_commit = next_commit.wrapping_add(1);
@@ -680,7 +733,7 @@ impl Journal {
                 _ => break,
             }
         }
-        Ok(Ok(next_commit))
+        Ok(Ok(end_transaction.unwrap_or(next_commit)))
     }
 
     /// Passes two and three: revoke records, then the replay, each walking the
@@ -699,7 +752,10 @@ impl Journal {
         let mut next_commit = self.header.sequence;
         let mut next_block = self.header.start;
         while !tid_geq(next_commit, end) {
-            let buf = self.read(fs, next_block).await?;
+            let buf = match self.read(fs, next_block).await? {
+                Ok(b) => b,
+                Err(e) => return Ok(Err(e)),
+            };
             next_block = self.wrap(next_block + 1);
             if get_u32_be(&buf, 0) != JBD2_MAGIC || get_u32_be(&buf, 8) != next_commit {
                 break;
@@ -721,7 +777,10 @@ impl Journal {
                             recovery.revoke_hits += 1;
                             continue;
                         }
-                        let mut data = self.read(fs, logged).await?;
+                        let mut data = match self.read(fs, logged).await? {
+                            Ok(b) => b,
+                            Err(e) => return Ok(Err(e)),
+                        };
                         if !self.data_ok(tag, &data, next_commit) {
                             recovery.errors.push(format!(
                                 "invalid checksum recovering data block {home} in the journal"

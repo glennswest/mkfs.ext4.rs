@@ -488,6 +488,17 @@ fn compare_group_descs<A: BlockDevice, B: BlockDevice>(
         if l.itable_unused != r.itable_unused {
             report.push(options, area(), "itable_unused", l.itable_unused, r.itable_unused, Significance::Incidental);
         }
+        // A bitmap checksum left 0 (the bitmap never written, as
+        // `write_bitmaps` skips an uninitialised group) against one stamped
+        // is structure; two stamped values differ with the bitmaps.
+        for (what, lc, rc) in [
+            ("block_bitmap_csum", l.block_bitmap_csum, r.block_bitmap_csum),
+            ("inode_bitmap_csum", l.inode_bitmap_csum, r.inode_bitmap_csum),
+        ] {
+            if (lc == 0) != (rc == 0) {
+                report.push(options, area(), what, format!("{lc:#010x}"), format!("{rc:#010x}"), Significance::Structural);
+            }
+        }
         if l.checksum != r.checksum {
             report.push(options, area(), "checksum", format!("{:#06x}", l.checksum), format!("{:#06x}", r.checksum), Significance::Identity);
         }
@@ -556,7 +567,23 @@ fn compare_inode(
         // it is where the data actually is.
         report.push(options, area(), "i_block", "…", "…", Significance::Structural);
     }
-    if l.mtime != r.mtime || l.ctime != r.ctime || l.crtime != r.crtime {
+    // How much of the large inode is in use changes the inode's checksum
+    // coverage, so it is structure, not identity (audit, batch 1).
+    if l.extra_isize != r.extra_isize {
+        report.push(options, area(), "extra_isize", l.extra_isize, r.extra_isize, Significance::Structural);
+    }
+    // When each time is is identity; *which* times are set is what the
+    // writer did.
+    let set = |i: &Inode| {
+        [i.atime, i.ctime, i.mtime, i.crtime, i.dtime]
+            .map(|t| if t != 0 { '1' } else { '0' })
+            .iter()
+            .collect::<String>()
+    };
+    if set(l) != set(r) {
+        report.push(options, area(), "timestamps set (a/c/m/cr/dtime)", set(l), set(r), Significance::Structural);
+    }
+    if l.atime != r.atime || l.mtime != r.mtime || l.ctime != r.ctime || l.crtime != r.crtime {
         report.push(options, area(), "timestamps", l.mtime, r.mtime, Significance::Identity);
     }
 }
