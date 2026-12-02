@@ -1171,7 +1171,7 @@ impl<D: BlockDevice> Filesystem<D> {
             Error::corrupt("group descriptor", format!("no group {group}"))
         })?;
         if desc.block_uninit() && self.csum_scheme != GroupDescCsum::None {
-            return Ok(self.uninit_bitmap(self.superblock.blocks_per_group));
+            return Ok(self.uninit_bitmap(self.superblock.clusters_per_group));
         }
         self.read_block(desc.block_bitmap).await
     }

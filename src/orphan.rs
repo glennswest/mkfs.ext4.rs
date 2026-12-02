@@ -29,8 +29,9 @@
 //! When the superblock records errors the chain is not trusted, as in
 //! `e2fsck`: it is dropped unwalked, and the full check that the errors force
 //! deals with the inodes. Quota usage is not adjusted (this crate does not
-//! maintain quota files), and neither is a bigalloc filesystem's, whose
-//! bitmaps count clusters (#12): there the orphans are left for the kernel.
+//! maintain quota files). Under bigalloc a bit is a cluster, freed once for
+//! all its blocks, and a truncation keeps the cluster its last kept block
+//! is in (#12).
 
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
@@ -136,12 +137,6 @@ pub async fn release_orphans<D: BlockDevice>(
         fs.flush_superblock().await?;
         return Ok(out);
     }
-    if sb.feature_ro_compat.contains(RoCompatFeatures::BIGALLOC) {
-        out.errors.push("orphans on a bigalloc filesystem are left for the kernel".into());
-        fs.flush_superblock().await?;
-        return Ok(out);
-    }
-
     let mut stats = AllocStats::default();
     let first_ino = sb.first_ino;
     let legal = |inum: u32| inum >= first_ino && inum <= sb.inodes_count;
@@ -196,13 +191,25 @@ async fn release_one<D: BlockDevice>(
     let next = inode.dtime;
     let truncated = inode.links_count > 0;
 
+    let bits = fs.superblock().cluster_bits();
     let mut freed = Vec::new();
     if has_valid_blocks(&inode) {
         if truncated {
             let cut = inode.size.div_ceil(fs.block_size() as u64);
+            // Under bigalloc a cluster the file keeps a block of stays
+            // allocated, as `release_inode_block` skips the rest of a
+            // cluster whose first block it kept (#12).
+            let kept_cluster = if bits > 0 && cut % (1 << bits) != 0 {
+                fs.resolve_block(&inode, cut - 1).await.ok().flatten().map(|b| b >> bits)
+            } else {
+                None
+            };
             if let Err(e) = truncate(fs, &mut inode, inum, cut, &mut freed).await {
                 out.errors.push(format!("truncating orphaned inode {inum}: {e}"));
                 return Ok(None);
+            }
+            if let Some(kept) = kept_cluster {
+                freed.retain(|&b| b >> bits != kept);
             }
             let unit = if inode.flags & iflags::HUGE_FILE != 0
                 && fs.superblock().feature_ro_compat.contains(RoCompatFeatures::HUGE_FILE)
@@ -211,7 +218,11 @@ async fn release_one<D: BlockDevice>(
             } else {
                 fs.block_size() as u64 / 512
             };
-            inode.blocks = inode.blocks.saturating_sub(freed.len() as u64 * unit);
+            // `i_blocks` counts clusters' worth under bigalloc.
+            let mut clusters: Vec<u64> = freed.iter().map(|&b| b >> bits).collect();
+            clusters.sort_unstable();
+            clusters.dedup();
+            inode.blocks = inode.blocks.saturating_sub((clusters.len() as u64 * unit) << bits);
         } else {
             let walked = fs.walk_blocks(&inode, |b| freed.push(b.physical)).await;
             if let Err(e) = walked {
@@ -738,14 +749,16 @@ struct AllocStats {
 
 impl AllocStats {
     /// `ext2fs_block_alloc_stats2(fs, block, -1)`. A block already free is
-    /// left alone rather than counted free twice.
+    /// left alone rather than counted free twice. Under bigalloc the bit is
+    /// the block's cluster's, freed once for all its blocks (#12).
     async fn free_block<D: BlockDevice>(&mut self, fs: &mut Filesystem<D>, block: u64) -> Result<()> {
         let sb = fs.superblock();
         if block < sb.first_data_block as u64 || block >= sb.blocks_count {
             return Ok(());
         }
+        let bits = sb.cluster_bits();
         let group = fs.group_of_block(block);
-        let bit = block - fs.group_first_block(group);
+        let bit = (block - fs.group_first_block(group)) >> bits;
         let bitmap = match self.block_bitmaps.entry(group) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(fs.read_block_bitmap(group).await?),
@@ -755,7 +768,7 @@ impl AllocStats {
         }
         Filesystem::<D>::set_bit(bitmap, bit, false);
         fs.group_descs_mut()[group as usize].free_blocks_count += 1;
-        fs.superblock_mut().free_blocks_count += 1;
+        fs.superblock_mut().free_blocks_count += 1 << bits;
         Ok(())
     }
 
@@ -794,7 +807,7 @@ impl AllocStats {
         let sb = fs.superblock().clone();
         let seed = fs.csum_seed();
         let has_csum = fs.has_metadata_csum();
-        let bb_len = (sb.blocks_per_group as usize).div_ceil(8);
+        let bb_len = (sb.clusters_per_group as usize).div_ceil(8);
         let ib_len = (sb.inodes_per_group as usize).div_ceil(8);
         for (group, bitmap) in &self.block_bitmaps {
             let desc = &mut fs.group_descs_mut()[*group as usize];

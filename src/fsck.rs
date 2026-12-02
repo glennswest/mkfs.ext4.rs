@@ -314,7 +314,7 @@ impl FsckReport {
 /// trade `e2fsck` has made by default since 1.42 (`EXT2FS_BMAP64_RBTREE`). A
 /// flat bitmap was 8 GiB at 256 TiB (#11); a fresh filesystem is a few runs
 /// per flex group.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct BlockRuns {
     runs: BTreeMap<u64, u64>,
     /// Blocks at or past this are ignored, as the device has none there.
@@ -949,7 +949,13 @@ async fn skip<D: BlockDevice>(
     // superblock's drift. e2fsck brings them into line when it may write, for
     // anyone reading them with dumpe2fs, and does not count it as a repair.
     if options.writes() {
-        let free_blocks: u64 = fs.group_descs().iter().map(|d| d.free_blocks_count as u64).sum();
+        // Descriptors count clusters, the superblock blocks (#12).
+        let bits = fs.superblock().cluster_bits();
+        let free_blocks: u64 = fs
+            .group_descs()
+            .iter()
+            .map(|d| (d.free_blocks_count as u64) << bits)
+            .sum();
         let free_inodes: u32 = fs.group_descs().iter().map(|d| d.free_inodes_count).sum();
         let sb = fs.superblock_mut();
         if sb.free_blocks_count != free_blocks || sb.free_inodes_count != free_inodes {
@@ -1020,6 +1026,16 @@ struct ScanState {
     /// The reference counts to correct, as (problem index, block, count),
     /// made by the caller once it knows it may write.
     refcount_fixes: Vec<(usize, u64, u32)>,
+    /// Under bigalloc (#12), the clusters claimed so far, each owner's
+    /// claimed once: two inodes in one cluster, or an inode in a cluster
+    /// metadata holds, is a cluster owned twice, as `e2fsck`'s cluster
+    /// `block_found_map` sees it. Unused without bigalloc, where `blocks`
+    /// already is per cluster.
+    clusters: BlockRuns,
+    /// Clusters claimed more than once.
+    duplicate_clusters: BTreeSet<u64>,
+    /// Blocks per cluster, as a power of two.
+    cluster_bits: u32,
     /// Blocks metadata owns, per group, so pass 5 can rebuild bitmaps.
     inodes_per_group: u32,
     first_ino: u32,
@@ -1042,8 +1058,31 @@ impl ScanState {
             names_complete: true,
             xattr_blocks: BTreeMap::new(),
             refcount_fixes: Vec::new(),
+            clusters: BlockRuns::new(
+                fs.superblock().blocks_count >> fs.superblock().cluster_bits(),
+            ),
+            duplicate_clusters: BTreeSet::new(),
+            cluster_bits: fs.superblock().cluster_bits(),
             inodes_per_group: fs.superblock().inodes_per_group,
             first_ino: fs.superblock().first_ino,
+        }
+    }
+
+    /// Claim, for one owner, the clusters holding its blocks: `runs` of
+    /// blocks, merged first so an owner never collides with itself.
+    fn claim_clusters(&mut self, runs: &BlockRuns) {
+        if self.cluster_bits == 0 {
+            return;
+        }
+        let bits = self.cluster_bits;
+        let mut own = BlockRuns::new(self.clusters.len);
+        for (s, e) in runs.within(0, u64::MAX) {
+            own.insert(s >> bits, ((e - 1) >> bits) + 1);
+        }
+        for (s, e) in own.within(0, u64::MAX) {
+            for (a, b) in self.clusters.insert(s, e) {
+                self.duplicate_clusters.extend(a..b);
+            }
         }
     }
 
@@ -1296,6 +1335,11 @@ async fn pass0_superblock<D: BlockDevice>(
         state.claim(sb.mmp_block);
     }
 
+    // Under bigalloc, every cluster the metadata touches, as one owner:
+    // the superblock, descriptors and bitmaps share clusters by design.
+    let metadata = state.blocks.clone();
+    state.claim_clusters(&metadata);
+
     Ok(())
 }
 
@@ -1307,7 +1351,10 @@ async fn pass1_inodes<D: BlockDevice>(
 ) -> Result<()> {
     let sb = fs.superblock().clone();
     let inode_size = sb.inode_size as usize;
-    let sectors_per_block = sb.block_size() as u64 / 512;
+    // `i_blocks` counts clusters' sectors under bigalloc (#12), as
+    // `e2fsck` multiplies its cluster count by `EXT2FS_CLUSTER_RATIO`.
+    let sectors_per_cluster = sb.cluster_size() as u64 / 512;
+    let bits = sb.cluster_bits();
 
     for group in 0..sb.group_count() {
         // Inodes at the end of a group that were never used need not be read.
@@ -1380,15 +1427,17 @@ async fn pass1_inodes<D: BlockDevice>(
                 continue;
             }
 
-            let mut counted = 0u64;
+            // The inode's blocks, merged, so its clusters can be counted and
+            // claimed once each.
+            let mut own = BlockRuns::new(sb.blocks_count);
             let mut bad = Vec::new();
             let walk = fs
                 .walk_blocks(&inode, |b| {
-                    counted += 1;
                     if b.physical == 0 || b.physical >= sb.blocks_count {
                         bad.push(b.physical);
                         return;
                     }
+                    own.insert(b.physical, b.physical + 1);
                     // The resize inode is the one inode that shares blocks by
                     // design: its double indirect block belongs to it, but
                     // everything that block points at is the reserved group
@@ -1403,6 +1452,13 @@ async fn pass1_inodes<D: BlockDevice>(
                     }
                 })
                 .await;
+
+            // Clusters it owns (blocks without bigalloc), out-of-range ones
+            // counted as one each as before.
+            let mut counted = bad.len() as u64 + distinct_clusters(&own, bits);
+            if !is_resize {
+                state.claim_clusters(&own);
+            }
 
             if let Err(e) = walk {
                 report.push(
@@ -1459,14 +1515,15 @@ async fn pass1_inodes<D: BlockDevice>(
             // The resize inode is the exception: it also counts the reserved
             // descriptor blocks it indexes but does not exclusively own.
             if inum != ino::RESIZE {
-                let expect = counted * sectors_per_block;
+                let expect = counted * sectors_per_cluster;
                 if inode.blocks != expect {
+                    let unit = if bits > 0 { "clusters" } else { "blocks" };
                     report.push(
                         1,
                         "i-blocks-wrong",
                         Severity::Fixable,
                         format!(
-                            "inode {inum} i_blocks is {}, but it owns {counted} blocks ({expect} sectors)",
+                            "inode {inum} i_blocks is {}, but it owns {counted} {unit} ({expect} sectors)",
                             inode.blocks
                         ),
                     );
@@ -1500,6 +1557,29 @@ async fn pass1_inodes<D: BlockDevice>(
             "duplicate-block",
             Severity::Serious,
             format!("block {block} is claimed more than once"),
+        );
+    }
+    // Clusters two owners share, where their blocks did not collide.
+    let shared: Vec<u64> = state
+        .duplicate_clusters
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let first = c << bits;
+            state.duplicates.range(first..first + (1 << bits)).next().is_none()
+        })
+        .take(8)
+        .collect();
+    for cluster in shared {
+        report.push(
+            1,
+            "duplicate-cluster",
+            Severity::Serious,
+            format!(
+                "cluster {cluster} (blocks {}..{}) is claimed by more than one owner",
+                cluster << bits,
+                (cluster + 1) << bits
+            ),
         );
     }
 
@@ -1884,6 +1964,28 @@ fn set_bits(bitmap: &mut [u8], start: u64, end: u64) {
     }
 }
 
+/// The distinct clusters `runs` of blocks touch: its block count without
+/// bigalloc.
+fn distinct_clusters(runs: &BlockRuns, bits: u32) -> u64 {
+    if bits == 0 {
+        return runs.count();
+    }
+    let mut total = 0u64;
+    let mut last: Option<u64> = None;
+    for (s, e) in runs.within(0, u64::MAX) {
+        let (lo, hi) = (s >> bits, (e - 1) >> bits);
+        let lo = match last {
+            Some(l) if lo <= l => l + 1,
+            _ => lo,
+        };
+        if hi >= lo {
+            total += hi - lo + 1;
+        }
+        last = Some(last.map_or(hi, |l| l.max(hi)));
+    }
+    total
+}
+
 /// Pass 5 — bitmaps and free counters.
 async fn pass5_bitmaps<D: BlockDevice>(
     fs: &mut Filesystem<D>,
@@ -1909,21 +2011,29 @@ async fn pass5_bitmaps<D: BlockDevice>(
         }
     };
 
+    let bits = sb.cluster_bits();
     for group in 0..sb.group_count() {
         let first = fs.group_first_block(group);
         let in_group = fs.group_block_count(group) as u64;
+        // A bit per cluster (#12); the group's clusters, the last short.
+        let clusters_in_group = in_group.div_ceil(1 << bits);
 
-        // What the block bitmap should say.
-        // Bits past the group's last block (the last group is short) and
-        // past blocks_per_group are set, as mke2fs writes them.
+        // What the block bitmap should say: a cluster is in use when any
+        // of its blocks is. Bits past the group's last cluster (the last
+        // group is short) and past clusters_per_group are set, as mke2fs
+        // writes them.
         let mut expected = vec![0u8; block_size];
-        let mut used_blocks = 0u64;
         for (s, e) in state.blocks.within(first, first + in_group) {
-            set_bits(&mut expected, s - first, e - first);
-            used_blocks += e - s;
+            set_bits(&mut expected, (s - first) >> bits, ((e - 1 - first) >> bits) + 1);
         }
-        set_bits(&mut expected, in_group, block_size as u64 * 8);
-        let free_blocks = (in_group - used_blocks) as u32;
+        set_bits(&mut expected, clusters_in_group, block_size as u64 * 8);
+        let used_clusters: u64 = expected
+            .iter()
+            .take((clusters_in_group as usize).div_ceil(8))
+            .map(|b| b.count_ones() as u64)
+            .sum::<u64>()
+            - (clusters_in_group.div_ceil(8) * 8 - clusters_in_group);
+        let free_blocks = (clusters_in_group - used_clusters) as u32;
 
         let actual = fs.read_block_bitmap(group).await?;
         if actual != expected {
@@ -2022,7 +2132,7 @@ async fn pass5_bitmaps<D: BlockDevice>(
         if options.writes() {
             let seed = fs.csum_seed();
             let has_csum = fs.has_metadata_csum();
-            let bb_len = (sb.blocks_per_group as usize).div_ceil(8);
+            let bb_len = (sb.clusters_per_group as usize).div_ceil(8);
             let ib_len = (sb.inodes_per_group as usize).div_ceil(8);
             let desc = &mut fs.group_descs_mut()[group as usize];
             if fix_blocks {
@@ -2041,7 +2151,8 @@ async fn pass5_bitmaps<D: BlockDevice>(
             }
         }
 
-        total_free_blocks += free_blocks as u64;
+        // The superblock counts blocks.
+        total_free_blocks += (free_blocks as u64) << bits;
         total_free_inodes += free_inodes;
     }
 
@@ -3018,5 +3129,96 @@ mod tests {
                 assert!(again.is_clean(), "{} {refcount}:\n{}", profile.name(), describe(&again));
             }
         }
+    }
+
+    /// A bigalloc filesystem: 64 MiB of 4 KiB blocks with 16 KiB clusters
+    /// in one group, or 16 KiB and 64 KiB clusters with 256 clusters per
+    /// group (16 and 4 groups).
+    async fn bigalloc(cluster: u32, clusters_per_group: Option<u32>) -> MemDevice {
+        let dev = MemDevice::new(64 * MIB);
+        let mut params = Params::new(Profile::Ext4)
+            .block_size(4096)
+            .features("bigalloc")
+            .cluster_size(cluster)
+            .uuid(*b"0123456789abcdef")
+            .mkfs_time(1_700_000_000);
+        params.blocks_per_group = clusters_per_group;
+        format(&dev, &params).await.unwrap();
+        dev
+    }
+
+    /// #12: what the formatter writes under bigalloc checks clean, and the
+    /// counts are clusters in the descriptors and blocks in the superblock.
+    #[tokio::test]
+    async fn a_bigalloc_filesystem_checks_clean() {
+        for (cluster, cpg, groups) in [(16_384, None, 1), (16_384, Some(256), 16), (65_536, Some(256), 4)] {
+            let dev = bigalloc(cluster, cpg).await;
+            let fs = Filesystem::open(&dev).await.unwrap();
+            let sb = fs.superblock();
+            assert_eq!(sb.cluster_size(), cluster, "{cluster}");
+            assert_eq!(fs.group_count(), groups, "{cluster}");
+            let ratio = 1u64 << sb.cluster_bits();
+            let clusters: u64 = fs.group_descs().iter().map(|d| d.free_blocks_count as u64).sum();
+            assert_eq!(sb.free_blocks_count, clusters * ratio, "{cluster}");
+            drop(fs);
+            let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+            assert!(report.is_clean(), "{cluster} {cpg:?}:\n{}", describe(&report));
+        }
+    }
+
+    /// #12: a cluster bit cleared, and a root directory whose `i_blocks`
+    /// counts its block rather than its cluster, are found and repaired.
+    #[tokio::test]
+    async fn bigalloc_bitmaps_and_i_blocks_are_checked_in_clusters() {
+        let dev = bigalloc(16_384, None).await;
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let root = fs.read_inode(ino::ROOT).await.unwrap();
+        assert_eq!(root.blocks, 16_384 / 512);
+        let block = fs.resolve_block(&root, 0).await.unwrap().unwrap();
+        let mut bitmap = fs.read_block_bitmap(0).await.unwrap();
+        Filesystem::<&MemDevice>::set_bit(&mut bitmap, block >> 2, false);
+        fs.write_block(fs.group_descs()[0].block_bitmap, &bitmap).await.unwrap();
+        let mut root = root;
+        root.blocks = 4096 / 512;
+        fs.write_inode(ino::ROOT, &root).await.unwrap();
+        drop(fs);
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        let found = codes(&report);
+        assert!(found.contains(&"block-bitmap-differs"), "{}", describe(&report));
+        assert!(found.contains(&"i-blocks-wrong"), "{}", describe(&report));
+
+        // The bitmap and counts are repaired here; i_blocks is reported.
+        check(&dev, &FsckOptions::repair()).await.unwrap();
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let bitmap = fs.read_block_bitmap(0).await.unwrap();
+        assert!(Filesystem::<&MemDevice>::test_bit(&bitmap, block >> 2));
+        let mut root = fs.read_inode(ino::ROOT).await.unwrap();
+        root.blocks = 16_384 / 512;
+        fs.write_inode(ino::ROOT, &root).await.unwrap();
+        drop(fs);
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "after repair:\n{}", describe(&again));
+    }
+
+    /// #12: lost+found moved to the block after the root directory's, in the
+    /// root directory's cluster. No block is owned twice; the cluster is.
+    #[tokio::test]
+    async fn bigalloc_finds_a_cluster_two_inodes_share() {
+        let dev = bigalloc(16_384, None).await;
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let root = fs.read_inode(ino::ROOT).await.unwrap();
+        let block = fs.resolve_block(&root, 0).await.unwrap().unwrap();
+        assert_eq!(block % 4, 0);
+        let lpf = crate::structs::superblock::GOOD_OLD_FIRST_INO;
+        let mut inode = fs.read_inode(lpf).await.unwrap();
+        inode.block[20..24].copy_from_slice(&(block as u32 + 1).to_le_bytes());
+        fs.write_inode(lpf, &inode).await.unwrap();
+        drop(fs);
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        let found = codes(&report);
+        assert!(found.contains(&"duplicate-cluster"), "{}", describe(&report));
+        assert!(!found.contains(&"duplicate-block"), "{}", describe(&report));
     }
 }

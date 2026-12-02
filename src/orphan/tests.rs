@@ -393,3 +393,102 @@ async fn an_illegal_orphan_stops_the_release_and_forces_the_check() {
     let fs = Filesystem::open(&dev).await.unwrap();
     assert_eq!(fs.superblock().last_orphan, 0);
 }
+
+/// #12: orphans on a bigalloc filesystem (16 KiB clusters, four blocks
+/// each). A ten-block file from a cluster boundary holds three clusters;
+/// deleted, all three come back. Truncated to five blocks, the cluster its
+/// fifth block is in stays allocated with the two blocks after it, and only
+/// the third cluster is freed, as `release_inode_block` frees it.
+#[tokio::test]
+async fn bigalloc_orphans_free_whole_clusters() {
+    for keep in [0u64, 5] {
+        let dev = MemDevice::new(64 * MIB);
+        let params = Params::new(Profile::Ext4)
+            .block_size(4096)
+            .features("bigalloc")
+            .cluster_size(16_384)
+            .uuid(*b"0123456789abcdef")
+            .mkfs_time(1_700_000_000);
+        format(&dev, &params).await.unwrap();
+        let mut fs = Filesystem::open(&dev).await.unwrap();
+        let before = counts(&fs);
+        let bs = fs.block_size() as u64;
+        let ratio = 4u64;
+        assert_eq!(fs.superblock().cluster_bits(), 2);
+
+        // Three free clusters in a row in group 0.
+        let bb = fs.read_block_bitmap(0).await.unwrap();
+        let first_cluster = (0u64..)
+            .find(|&c| (c..c + 3).all(|k| !Filesystem::<&MemDevice>::test_bit(&bb, k)))
+            .unwrap();
+        let start = fs.group_first_block(0) + first_cluster * ratio;
+
+        let inum = free_inode(&fs).await;
+        let inode_size = fs.superblock().inode_size as usize;
+        let mut inode = Inode::new(inode_size, 32);
+        inode.mode = mode::IFREG | 0o644;
+        inode.links_count = (keep > 0) as u16;
+        inode.size = if keep == 0 { 0 } else { keep * bs - 100 };
+        inode.blocks = 3 * ratio * bs / 512;
+        inode.generation = 0x5eed;
+        inode.flags |= iflags::EXTENTS;
+        inode.block = extent::build_inline(&[Extent { block: 0, len: 10, start }]).unwrap();
+        for b in start..start + 10 {
+            fs.write_block(b, &vec![0x5a; bs as usize]).await.unwrap();
+        }
+        fs.write_inode(inum, &inode).await.unwrap();
+
+        // Allocate the three clusters and the inode, counts and checksums kept.
+        let desc = fs.group_descs()[0];
+        let sb = fs.superblock().clone();
+        let mut bb = bb;
+        for c in first_cluster..first_cluster + 3 {
+            Filesystem::<&MemDevice>::set_bit(&mut bb, c, true);
+        }
+        fs.write_block(desc.block_bitmap, &bb).await.unwrap();
+        let mut ib = fs.read_inode_bitmap(0).await.unwrap();
+        Filesystem::<&MemDevice>::set_bit(&mut ib, (inum - 1) as u64, true);
+        fs.write_block(desc.inode_bitmap, &ib).await.unwrap();
+        let seed = fs.csum_seed();
+        let d = &mut fs.group_descs_mut()[0];
+        d.free_blocks_count -= 3;
+        d.free_inodes_count -= 1;
+        d.itable_unused = d.itable_unused.min(sb.inodes_per_group - inum);
+        d.block_bitmap_csum =
+            csum::bitmap_csum(seed, &bb[..(sb.clusters_per_group as usize).div_ceil(8)]);
+        d.inode_bitmap_csum =
+            csum::bitmap_csum(seed, &ib[..(sb.inodes_per_group as usize).div_ceil(8)]);
+        let s = fs.superblock_mut();
+        s.free_blocks_count -= 3 * ratio;
+        s.free_inodes_count -= 1;
+        fs.flush_group_descs().await.unwrap();
+        fs.flush_superblock().await.unwrap();
+        if keep > 0 {
+            link(&fs, inum, b"kept").await;
+        }
+        chain(&mut fs, &[inum]).await;
+        drop(fs);
+
+        let what = format!("keep {keep}");
+        let report = check(&dev, &FsckOptions::repair()).await.unwrap();
+        assert_eq!(codes(&report), ["orphan-released"], "{what}: {:?}", report.problems);
+
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let bb = fs.read_block_bitmap(0).await.unwrap();
+        let held: Vec<bool> = (first_cluster..first_cluster + 3)
+            .map(|c| Filesystem::<&MemDevice>::test_bit(&bb, c))
+            .collect();
+        if keep == 0 {
+            assert_eq!(counts(&fs).0, before.0, "{what}");
+            assert_eq!(held, [false, false, false], "{what}");
+        } else {
+            let inode = fs.read_inode(inum).await.unwrap();
+            assert_eq!(held, [true, true, false], "{what}");
+            assert_eq!(inode.blocks, 2 * ratio * bs / 512, "{what}");
+            assert_eq!(counts(&fs).0, before.0 - 2 * ratio, "{what}");
+            assert_eq!(counts(&fs).2, before.2 - 2, "{what}");
+        }
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "{what}: {:?}", again.problems);
+    }
+}
