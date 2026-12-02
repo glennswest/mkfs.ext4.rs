@@ -59,6 +59,8 @@ pub mod iflags {
     pub const EXTENTS: u32 = 0x0008_0000;
     /// `EXT4_INLINE_DATA_FL`
     pub const INLINE_DATA: u32 = 0x1000_0000;
+    /// `EXT4_CASEFOLD_FL` — names are compared, and hashed, casefolded.
+    pub const CASEFOLD: u32 = 0x4000_0000;
 }
 
 /// Field offsets within an inode.

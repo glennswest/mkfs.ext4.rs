@@ -391,10 +391,13 @@ pub fn set_count(block: &mut [u8], count_offset: usize, count: u16) {
 /// array and the header share them, which is why `struct ext2_dx_countlimit`
 /// and the first `struct ext2_dx_entry` sit at the same address. Nothing needs
 /// the missing hash: everything below entry one's hash belongs to entry zero.
+///
+/// The block number is masked to its low 28 bits, as `ext2fs` and the
+/// kernel read `dx_entry.block` (the top bits are reserved).
 pub fn entry(block: &[u8], count_offset: usize, index: usize) -> (u32, u32) {
     let at = count_offset + index * ENTRY_LEN;
     let hash = if index == 0 { 0 } else { get_u32(block, at) };
-    (hash, get_u32(block, at + 4))
+    (hash, get_u32(block, at + 4) & 0x0fff_ffff)
 }
 
 /// Write one index entry.
@@ -415,10 +418,21 @@ pub fn set_entry(block: &mut [u8], count_offset: usize, index: usize, hash: u32,
 ///
 /// Entries are in ascending hash order and the first one's hash is ignored, so
 /// this is the last entry whose hash is not greater than the one wanted.
+///
+/// A node whose count is 0 or above its limit, or whose limit runs past the
+/// block, is corruption (`ext2fs_link`'s `!count || count > limit`), never
+/// an index past the buffer.
 pub fn find(block: &[u8], count_offset: usize, hash: u32) -> Result<usize> {
     let count = count(block, count_offset) as usize;
+    let limit = get_u16(block, count_offset) as usize;
     if count == 0 {
         return Err(Error::corrupt("htree", "index block holds no entries"));
+    }
+    if count > limit || count_offset + limit * ENTRY_LEN > block.len() {
+        return Err(Error::corrupt(
+            "htree",
+            format!("index block holds {count} entries, limit {limit}"),
+        ));
     }
     let mut chosen = 0;
     for i in 1..count {

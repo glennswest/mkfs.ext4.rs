@@ -94,7 +94,7 @@ use crate::orphan;
 use crate::recovery::{self, Journal};
 use crate::structs::dirent::{self, file_type};
 use crate::structs::htree;
-use crate::structs::inode::{mode, Inode};
+use crate::structs::inode::{iflags, mode, Inode};
 use crate::structs::superblock::{ino, state, Superblock, SUPERBLOCK_LEN};
 use crate::structs::xattr;
 
@@ -436,79 +436,117 @@ pub async fn check_opened<D: BlockDevice>(
         return Ok(report);
     }
 
-    let mut state = ScanState::new(fs);
+    // e2fsck restarts from the beginning when pass 2 finds a name for an
+    // inode its descriptor said was never used (PR_2_INOREF_IN_UNUSED,
+    // PR_2_INOREF_BG_INO_UNINIT): the descriptor is corrected and pass 1
+    // reads the inodes it skipped. Once, as e2fsck's restart flag allows.
+    let mut restarted = false;
+    let before_passes = report.problems.len();
+    let (mut state, desc_csum_fixes, orphan_block_fixes) = loop {
+        let mut state = ScanState::new(fs);
 
-    pass0_superblock(fs, &mut report, &mut state).await?;
-    // e2fsck's PR_0_GDT_CSUM fix: the descriptor is restamped by the flush
-    // at the end of a writing check, its fields as they are (1.47.3 leaves a
-    // repaired descriptor byte-identical but for the checksum). Preen makes
-    // the same repair (#18). What it let pass 1 skip stays unseen, so pass 5
-    // still frees nothing in that group (#42).
-    let desc_csum_fixes: Vec<usize> = if options.writes() {
-        report
+        pass0_superblock(fs, &mut report, &mut state).await?;
+        // e2fsck's PR_0_GDT_CSUM fix: the descriptor is restamped by the flush
+        // at the end of a writing check, its fields as they are (1.47.3 leaves a
+        // repaired descriptor byte-identical but for the checksum). Preen makes
+        // the same repair (#18). What it let pass 1 skip stays unseen, so pass 5
+        // still frees nothing in that group (#42).
+        let desc_csum_fixes: Vec<usize> = if options.writes() {
+            report
+                .problems
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.code == "group-desc-csum")
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Do not write through a primary whose checksum failed unless a valid
+        // backup confirms its layout. Even the ordinary end-of-check superblock
+        // flush would silently restamp an untrusted primary.
+        if options.writes()
+            && report.problems.iter().any(|p| p.code == "superblock-csum")
+            && !valid_matching_superblock_backup(fs).await?
+        {
+            return Ok(report);
+        }
+        // Geometry no pass can walk — every later one sizes inode tables and
+        // bitmaps from it, and a zero divides (#41). `open` refuses it already;
+        // this is for a handle whose superblock was changed after it opened.
+        if report
             .problems
             .iter()
-            .enumerate()
-            .filter(|(_, p)| p.code == "group-desc-csum")
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // Do not write through a primary whose checksum failed unless a valid
-    // backup confirms its layout. Even the ordinary end-of-check superblock
-    // flush would silently restamp an untrusted primary.
-    if options.writes()
-        && report.problems.iter().any(|p| p.code == "superblock-csum")
-        && !valid_matching_superblock_backup(fs).await?
-    {
-        return Ok(report);
-    }
-    // Geometry no pass can walk — every later one sizes inode tables and
-    // bitmaps from it, and a zero divides (#41). `open` refuses it already;
-    // this is for a handle whose superblock was changed after it opened.
-    if report
-        .problems
-        .iter()
-        .any(|p| p.code == "zero-geometry" || p.code == "bad-inode-size")
-    {
-        return Ok(report);
-    }
-    // release_orphan_inodes, which e2fsck runs at the end of its superblock
-    // checks — never on a read-only check, and not on geometry pass 0 could
-    // not trust.
-    let pass0_serious = report.problems.iter().any(|p| p.severity == Severity::Serious);
-    if options.writes() && !pass0_serious && orphan::has_orphans(fs.superblock()) {
-        orphan_stage(fs, &mut report, now).await?;
-    }
-    if !options.force {
-        match check_due(fs, &report, options, now).await? {
-            Some(reason) => report.scope = CheckScope::Due(reason),
-            None => return skip(fs, report, options, now).await,
+            .any(|p| p.code == "zero-geometry" || p.code == "bad-inode-size")
+        {
+            return Ok(report);
         }
-    }
-    // e2fsck's check_init_orphan_file: every orphan file block must carry
-    // the magic and checksum `ext4_init_orphan_info` checks at mount, or the
-    // kernel refuses the filesystem (#32). Rewritten empty when repairing,
-    // with the other repairs below, so a preen halt leaves it untouched.
-    let mut orphan_block_fixes = Vec::new();
-    for (physical, why) in orphan::bad_orphan_file_blocks(fs).await? {
-        let (code, what) = match why {
-            orphan::BadOrphanBlock::Magic => ("orphan-file-block-magic", "has no orphan block magic"),
-            orphan::BadOrphanBlock::Checksum => ("orphan-file-block-csum", "checksum does not match"),
-        };
-        orphan_block_fixes.push((report.problems.len(), physical));
-        report.push(
-            0,
-            code,
-            Severity::Fixable,
-            format!("orphan file block {physical} {what}; the kernel will not mount it"),
-        );
-    }
-    pass1_inodes(fs, &mut report, &mut state).await?;
-    pass2_directories(fs, &mut report, &mut state).await?;
+        // release_orphan_inodes, which e2fsck runs at the end of its superblock
+        // checks — never on a read-only check, and not on geometry pass 0 could
+        // not trust.
+        let pass0_serious = report.problems.iter().any(|p| p.severity == Severity::Serious);
+        let orphan_notes = report.problems.len();
+        if options.writes() && !pass0_serious && orphan::has_orphans(fs.superblock()) {
+            orphan_stage(fs, &mut report, now).await?;
+        }
+        let orphan_notes = orphan_notes..report.problems.len();
+        if !options.force && !restarted {
+            match check_due(fs, &report, options, now).await? {
+                Some(reason) => report.scope = CheckScope::Due(reason),
+                None => return skip(fs, report, options, now).await,
+            }
+        }
+        // e2fsck's check_init_orphan_file: every orphan file block must carry
+        // the magic and checksum `ext4_init_orphan_info` checks at mount, or the
+        // kernel refuses the filesystem (#32). Rewritten empty when repairing,
+        // with the other repairs below, so a preen halt leaves it untouched.
+        let mut orphan_block_fixes = Vec::new();
+        for (physical, why) in orphan::bad_orphan_file_blocks(fs).await? {
+            let (code, what) = match why {
+                orphan::BadOrphanBlock::Magic => ("orphan-file-block-magic", "has no orphan block magic"),
+                orphan::BadOrphanBlock::Checksum => ("orphan-file-block-csum", "checksum does not match"),
+            };
+            orphan_block_fixes.push((report.problems.len(), physical));
+            report.push(
+                0,
+                code,
+                Severity::Fixable,
+                format!("orphan file block {physical} {what}; the kernel will not mount it"),
+            );
+        }
+        pass1_inodes(fs, &mut report, &mut state).await?;
+        pass2_directories(fs, &mut report, &mut state).await?;
+        if options.writes() && !restarted && !state.unused_refs.is_empty() {
+            // What this round has already done stays reported: the orphans
+            // it released, and the descriptors the flush below restamps and
+            // corrects. The rest is found again by the next round.
+            let mut kept: Vec<Problem> = report.problems[orphan_notes].to_vec();
+            kept.extend(
+                report
+                    .problems
+                    .iter()
+                    .filter(|p| p.code == "entry-in-unused-inodes" || p.code == "group-desc-csum")
+                    .cloned()
+                    .map(|mut p| {
+                        p.fixed = true;
+                        p
+                    }),
+            );
+            for &group in &state.unused_refs {
+                let desc = &mut fs.group_descs_mut()[group as usize];
+                desc.itable_unused = 0;
+                desc.flags &= !crate::structs::group_desc::bg_flags::INODE_UNINIT;
+            }
+            fs.flush_group_descs().await?;
+            report.problems.truncate(before_passes);
+            report.problems.extend(kept);
+            restarted = true;
+            continue;
+        }
+        break (state, desc_csum_fixes, orphan_block_fixes);
+    };
     pass3_connectivity(fs, &mut report, &mut state).await?;
-    let link_fixes = pass4_link_counts(fs, &mut report, &mut state).await?;
+    let link_fixes = pass4_link_counts(fs, &mut report, &mut state, options.writes()).await?;
 
     report.blocks_used = state.blocks.count();
     report.inodes_used = state.inodes_in_use.len() as u32;
@@ -536,6 +574,33 @@ pub async fn check_opened<D: BlockDevice>(
                 inode.links_count = observed;
                 fs.write_inode(inum, &inode).await?;
                 report.problems[index].fixed = true;
+            }
+        }
+        // PR_1_SET_DTIME, PR_1_BAD_I_BLOCKS.
+        for (index, inum, fix) in std::mem::take(&mut state.inode_fixes) {
+            let mut inode = fs.read_inode(inum).await?;
+            match fix {
+                InodeFix::ClearDtime => inode.dtime = 0,
+                InodeFix::Blocks(sectors) => inode.blocks = sectors,
+            }
+            fs.write_inode(inum, &inode).await?;
+            report.problems[index].fixed = true;
+        }
+        // PR_1_BAD_I_SIZE: a directory's size is where its last block ends.
+        for (index, inum, size) in std::mem::take(&mut state.dir_size_fixes) {
+            let mut inode = fs.read_inode(inum).await?;
+            inode.size = size;
+            fs.write_inode(inum, &inode).await?;
+            report.problems[index].fixed = true;
+        }
+        // PR_0_GDT_ITABLE_UNUSED: zeroed, as e2fsck zeroes it; pass 1 read
+        // the whole table already. The descriptors are flushed at the end.
+        if !state.whole_tables.is_empty() {
+            for &group in &state.whole_tables {
+                fs.group_descs_mut()[group as usize].itable_unused = 0;
+            }
+            for p in report.problems.iter_mut().filter(|p| p.code == "itable-unused-wrong") {
+                p.fixed = true;
             }
         }
         // e2fsck's adjust_extattr_refcount: h_refcount set to the inodes
@@ -781,6 +846,9 @@ async fn orphan_stage<D: BlockDevice>(
     Ok(())
 }
 
+/// `EXT2_LINK_MAX`: past it a directory's link count is 1 (`dir_nlink`).
+const EXT2_LINK_MAX: u32 = 65000;
+
 /// What `e2fsck -p` repairs without asking: the problems `e2fsck`'s problem
 /// table flags `PR_PREEN_OK` that this checker repairs (`PR_4_BAD_REF_COUNT`,
 /// pass 5's bitmap differences and free counts).
@@ -789,6 +857,15 @@ const PREEN_OK: &[&str] = &[
     "group-desc-csum",
     "recover-flag-without-journal",
     "link-count-wrong",
+    "dir-link-overflow",
+    // PR_0_GDT_ITABLE_UNUSED, PR_2_INOREF_IN_UNUSED /
+    // PR_2_INOREF_BG_INO_UNINIT, PR_1_BAD_I_SIZE.
+    "itable-unused-wrong",
+    "entry-in-unused-inodes",
+    "dir-size-wrong",
+    // PR_1_SET_DTIME, PR_1_BAD_I_BLOCKS.
+    "deleted-but-linked",
+    "i-blocks-wrong",
     "block-bitmap-differs",
     "inode-bitmap-differs",
     "group-free-blocks-wrong",
@@ -995,6 +1072,15 @@ async fn skip<D: BlockDevice>(
     Ok(report)
 }
 
+/// A field pass 1 rewrites in an inode.
+#[derive(Debug, Clone, Copy)]
+enum InodeFix {
+    /// `i_dtime` = 0 on an inode with links (PR_1_SET_DTIME).
+    ClearDtime,
+    /// `i_blocks` = the sectors the inode owns (PR_1_BAD_I_BLOCKS).
+    Blocks(u64),
+}
+
 /// What the passes accumulate.
 struct ScanState {
     /// Blocks claimed by metadata or by some inode.
@@ -1005,8 +1091,24 @@ struct ScanState {
     inodes_in_use: BTreeSet<u32>,
     /// Directories found in pass 1.
     directories: BTreeSet<u32>,
-    /// Link counts observed from directory entries.
-    observed_links: BTreeMap<u32, u16>,
+    /// Link counts observed from directory entries. Wider than
+    /// `i_links_count`: a directory can have more names than it can count
+    /// (`dir_nlink`).
+    observed_links: BTreeMap<u32, u32>,
+    /// Groups whose `bg_itable_unused` pass 0 found impossible (more than the
+    /// group's free inodes, or than it has): pass 1 reads their whole inode
+    /// table, as e2fsck does once PR_0_GDT_ITABLE_UNUSED has zeroed it.
+    whole_tables: BTreeSet<u32>,
+    /// Groups a directory entry reached into the unused part of
+    /// (PR_2_INOREF_IN_UNUSED / PR_2_INOREF_BG_INO_UNINIT): the inode pass 1
+    /// skipped is named, so the check restarts with that part read.
+    unused_refs: BTreeSet<u32>,
+    /// Directories whose `i_size` disagrees with the blocks they map
+    /// (PR_1_BAD_I_SIZE), as (problem index, inode, size to set).
+    dir_size_fixes: Vec<(usize, u32, u64)>,
+    /// Inode fields pass 1 found wrong and e2fsck rewrites, as (problem
+    /// index, inode, what to set).
+    inode_fixes: Vec<(usize, u32, InodeFix)>,
     /// Parent directory of each directory, as its own ".." claims it. Only a
     /// claim: pass 3 checks it against `children`, never walks it (#42).
     parents: BTreeMap<u32, u32>,
@@ -1061,6 +1163,10 @@ impl ScanState {
             inodes_in_use: BTreeSet::new(),
             directories: BTreeSet::new(),
             observed_links: BTreeMap::new(),
+            whole_tables: BTreeSet::new(),
+            unused_refs: BTreeSet::new(),
+            dir_size_fixes: Vec::new(),
+            inode_fixes: Vec::new(),
             parents: BTreeMap::new(),
             children: BTreeMap::new(),
             disconnected: BTreeSet::new(),
@@ -1330,6 +1436,22 @@ async fn pass0_superblock<D: BlockDevice>(
                     ),
                 );
             }
+            // PR_0_GDT_ITABLE_UNUSED: more unused inodes than free ones, or
+            // than the group has, is a count nothing may skip by.
+            if desc.itable_unused > desc.free_inodes_count
+                || desc.itable_unused > sb.inodes_per_group
+            {
+                state.whole_tables.insert(group);
+                report.push(
+                    0,
+                    "itable-unused-wrong",
+                    Severity::Fixable,
+                    format!(
+                        "group {group} descriptor has invalid unused inodes count {}",
+                        desc.itable_unused
+                    ),
+                );
+            }
         }
     }
 
@@ -1372,13 +1494,32 @@ async fn pass1_inodes<D: BlockDevice>(
         // Inodes at the end of a group that were never used need not be read.
         // Skipping them is what makes checking a large, empty filesystem quick,
         // and it is only safe because the group descriptor is checksummed.
+        // INODE_UNINIT is a group none of whose inodes was ever used
+        // (`ext2fs_get_next_inode_full` skips it under group checksums).
         let unused = fs
             .group_descs()
             .get(group as usize)
             .filter(|_| fs.csum_scheme() != GroupDescCsum::None)
-            .map(|d| d.itable_unused.min(sb.inodes_per_group))
+            .filter(|_| !state.whole_tables.contains(&group))
+            .map(|d| {
+                if d.flags & crate::structs::group_desc::bg_flags::INODE_UNINIT != 0 {
+                    sb.inodes_per_group
+                } else {
+                    d.itable_unused.min(sb.inodes_per_group)
+                }
+            })
             .unwrap_or(0);
         let live = sb.inodes_per_group - unused;
+        // An inode table pass 0 found outside the filesystem cannot be read;
+        // what its inodes own goes unseen, so nothing is freed or recounted.
+        let table = fs.group_descs().get(group as usize).map_or(0, |d| d.inode_table);
+        if table == 0
+            || table.saturating_add(sb.itable_blocks_per_group() as u64) > sb.blocks_count
+        {
+            state.blocks_complete = false;
+            state.inodes_complete = false;
+            continue;
+        }
         // Skipping them on a descriptor that failed its checksum is trusting
         // the one field that cannot be: whatever those inodes own goes
         // unseen, so nothing may be freed or recounted on this scan (#42).
@@ -1420,7 +1561,9 @@ async fn pass1_inodes<D: BlockDevice>(
             }
 
             // A deleted inode with links is a contradiction.
+            // PR_1_SET_DTIME: the deletion time is cleared.
             if inode.links_count > 0 && inode.dtime != 0 {
+                state.inode_fixes.push((report.problems.len(), inum, InodeFix::ClearDtime));
                 report.push(
                     1,
                     "deleted-but-linked",
@@ -1432,12 +1575,13 @@ async fn pass1_inodes<D: BlockDevice>(
                 );
             }
 
-            // Most of the reserved range carries no user data. The root
-            // directory, the journal and the resize inode are walked.
+            // Every reserved inode's blocks are walked and claimed, as
+            // e2fsck's `check_blocks` does for each: the bad-block list
+            // (inode 1), the user and group quota files (3, 4), the boot
+            // loader (5), as well as the root, the journal and the resize
+            // inode. Most own nothing; those that do must not have their
+            // blocks freed by pass 5.
             let is_resize = inum == ino::RESIZE;
-            if reserved && inum != ino::JOURNAL && inum != ino::ROOT && !is_resize {
-                continue;
-            }
 
             // The inode's blocks, merged, so its clusters can be counted and
             // claimed once each.
@@ -1530,6 +1674,8 @@ async fn pass1_inodes<D: BlockDevice>(
                 let expect = counted * sectors_per_cluster;
                 if inode.blocks != expect {
                     let unit = if bits > 0 { "clusters" } else { "blocks" };
+                    // PR_1_BAD_I_BLOCKS: set to what the inode owns.
+                    state.inode_fixes.push((report.problems.len(), inum, InodeFix::Blocks(expect)));
                     report.push(
                         1,
                         "i-blocks-wrong",
@@ -1610,27 +1756,67 @@ async fn pass2_directories<D: BlockDevice>(
         .contains(crate::features::IncompatFeatures::FILETYPE);
 
     let dirs: Vec<u32> = state.directories.iter().copied().collect();
+    let block_size = sb.block_size() as u64;
+    // Names a directory has given an ordinary entry, and where: a second is
+    // a hard link to a directory (PR_2_LINK_DIR).
+    let mut named_dirs: BTreeMap<u32, u32> = BTreeMap::new();
+    let reserved_name = |inum: u32| {
+        (inum < sb.first_ino && inum != ino::ROOT)
+            || [sb.usr_quota_inum, sb.grp_quota_inum, sb.prj_quota_inum, sb.orphan_file_inum]
+                .contains(&inum)
+    };
     for dir_ino in dirs {
         let dir = fs.read_inode(dir_ino).await?;
-        let blocks = dir.size.div_ceil(sb.block_size() as u64);
+
+        // The blocks the directory maps, in logical order: what e2fsck's
+        // pass 2 reads (the dblist pass 1 built), not what `i_size` says. A
+        // corrupt size neither hides names nor makes the walk endless.
+        let mut mapped: Vec<(u64, u64)> = Vec::new();
+        let mut walk_failed = false;
+        if let Err(e) = fs
+            .walk_blocks(&dir, |b| {
+                if let Some(l) = b.logical {
+                    mapped.push((l, b.physical));
+                }
+            })
+            .await
+        {
+            report.push(
+                2,
+                "dir-block-unreadable",
+                Severity::Serious,
+                format!("directory {dir_ino} block map could not be walked: {e}"),
+            );
+            walk_failed = true;
+        }
+        mapped.sort_unstable();
+
+        // PR_1_BAD_I_SIZE for a directory: a whole number of blocks, ending
+        // with the last block it maps (up to `s_prealloc_dir_blocks` short).
+        if let Some(&(last, _)) = mapped.last() {
+            let want = (last + 1) * block_size;
+            let nblock = dir.size / block_size;
+            let bad = dir.size % block_size != 0
+                || nblock > last + 1
+                || (nblock < last + 1 && last + 1 - nblock > sb.prealloc_dir_blocks as u64);
+            if bad && !walk_failed {
+                state.dir_size_fixes.push((report.problems.len(), dir_ino, want));
+                report.push(
+                    1,
+                    "dir-size-wrong",
+                    Severity::Fixable,
+                    format!("directory {dir_ino} i_size is {}, should be {want}", dir.size),
+                );
+            }
+        }
 
         let mut entries = Vec::new();
-        let mut walk_failed = false;
-        for logical in 0..blocks {
-            let physical = match fs.resolve_block(&dir, logical).await {
-                Ok(Some(p)) => p,
-                Ok(None) => continue,
-                Err(e) => {
-                    report.push(
-                        2,
-                        "dir-block-unreadable",
-                        Severity::Serious,
-                        format!("directory {dir_ino} block {logical} could not be mapped: {e}"),
-                    );
-                    walk_failed = true;
-                    break;
-                }
-            };
+        for &(logical, physical) in &mapped {
+            if physical == 0 || physical >= sb.blocks_count {
+                // Pass 1 reported it; there is nothing here to read.
+                walk_failed = true;
+                continue;
+            }
             let buf = match fs.read_block(physical).await {
                 Ok(b) => b,
                 Err(e) => {
@@ -1749,6 +1935,9 @@ async fn pass2_directories<D: BlockDevice>(
                 continue;
             }
             if !seen_names.insert(entry.name.clone()) {
+                // e2fsck removes the duplicate before counting
+                // (PR_2_DUPLICATE_DIRENT); a count taken with it is wrong.
+                state.names_complete = false;
                 report.push(
                     2,
                     "duplicate-name",
@@ -1758,6 +1947,53 @@ async fn pass2_directories<D: BlockDevice>(
                         entry.name_string()
                     ),
                 );
+            }
+            // PR_2_BAD_INO: a reserved inode, a quota file or the orphan
+            // file is never named by a directory. Not counted as a link.
+            if reserved_name(entry.inode) && entry.name != b"." && entry.name != b".." {
+                report.push(
+                    2,
+                    "entry-names-reserved-inode",
+                    Severity::Serious,
+                    format!(
+                        "directory {dir_ino} entry '{}' names reserved inode {}",
+                        entry.name_string(),
+                        entry.inode
+                    ),
+                );
+                continue;
+            }
+            // PR_2_INOREF_IN_UNUSED / PR_2_INOREF_BG_INO_UNINIT: a name for
+            // an inode its descriptor says was never used. Pass 1 did not
+            // read it, so nothing it owns was claimed: no count from this
+            // scan may be trusted, and a repairing check restarts with the
+            // descriptor corrected.
+            if !state.inodes_in_use.contains(&entry.inode) {
+                let group = (entry.inode - 1) / sb.inodes_per_group;
+                let index = (entry.inode - 1) % sb.inodes_per_group;
+                let hidden = fs.csum_scheme() != GroupDescCsum::None
+                    && !state.whole_tables.contains(&group)
+                    && fs.group_descs().get(group as usize).is_some_and(|d| {
+                        d.flags & crate::structs::group_desc::bg_flags::INODE_UNINIT != 0
+                            || index >= sb.inodes_per_group - d.itable_unused.min(sb.inodes_per_group)
+                    });
+                if hidden {
+                    state.unused_refs.insert(group);
+                    state.blocks_complete = false;
+                    state.inodes_complete = false;
+                    state.names_complete = false;
+                    report.push(
+                        2,
+                        "entry-in-unused-inodes",
+                        Severity::Fixable,
+                        format!(
+                            "directory {dir_ino} entry '{}' names inode {} in group {group}'s unused inodes",
+                            entry.name_string(),
+                            entry.inode
+                        ),
+                    );
+                    continue;
+                }
             }
             if !state.inodes_in_use.contains(&entry.inode) {
                 report.push(
@@ -1805,6 +2041,24 @@ async fn pass2_directories<D: BlockDevice>(
             // walks. "." and ".." are claims the directory makes about
             // itself, and are checked against these edges, not walked.
             if entry.name != b"." && entry.name != b".." && state.directories.contains(&entry.inode) {
+                // PR_2_LINK_DIR: a directory has one name. e2fsck clears the
+                // second; here it is reported, not counted, and no link count
+                // is set from a tree that has it.
+                if let Some(first) = named_dirs.insert(entry.inode, dir_ino) {
+                    named_dirs.insert(entry.inode, first);
+                    state.names_complete = false;
+                    report.push(
+                        2,
+                        "dir-hard-link",
+                        Severity::Serious,
+                        format!(
+                            "directory {dir_ino} entry '{}' is a second name for directory {} (first in {first})",
+                            entry.name_string(),
+                            entry.inode
+                        ),
+                    );
+                    continue;
+                }
                 state.children.entry(dir_ino).or_default().push(entry.inode);
             }
 
@@ -1902,6 +2156,7 @@ async fn pass4_link_counts<D: BlockDevice>(
     fs: &Filesystem<D>,
     report: &mut FsckReport,
     state: &mut ScanState,
+    writes: bool,
 ) -> Result<Vec<(usize, u32, u16)>> {
     let mut fixes = Vec::new();
     let inodes: Vec<u32> = state.inodes_in_use.iter().copied().collect();
@@ -1920,6 +2175,12 @@ async fn pass4_link_counts<D: BlockDevice>(
         if orphan_file != 0 && inum == orphan_file {
             continue;
         }
+        // Nor is the project quota file, which takes an ordinary inode
+        // number (pass4.c skips `quota_type2inum(PRJQUOTA)`).
+        let prj_quota = fs.superblock().prj_quota_inum;
+        if prj_quota != 0 && inum == prj_quota {
+            continue;
+        }
         // A directory no name reaches is reported by pass 3; counting its
         // links down to the names it has left would make the loss permanent
         // (#42). e2fsck reconnects it first; this checker does not.
@@ -1927,7 +2188,13 @@ async fn pass4_link_counts<D: BlockDevice>(
             continue;
         }
         let inode = fs.read_inode(inum).await?;
-        let observed = state.observed_links.get(&inum).copied().unwrap_or(0);
+        let mut observed = state.observed_links.get(&inum).copied().unwrap_or(0);
+        // A directory with more names than EXT2_LINK_MAX counts 1
+        // (`dir_nlink`), as pass4.c sets `link_counted`.
+        let isdir = state.directories.contains(&inum);
+        if isdir && observed > EXT2_LINK_MAX {
+            observed = 1;
+        }
 
         if observed == 0 {
             report.push(
@@ -1942,8 +2209,25 @@ async fn pass4_link_counts<D: BlockDevice>(
             continue;
         }
 
-        if inode.links_count != observed {
-            fixes.push((report.problems.len(), inum, observed));
+        if u32::from(inode.links_count) != observed {
+            // A count that overflowed to 1 and could now be exact is put back
+            // without calling it an error, and not at all when only reading
+            // (PR_4_DIR_OVERFLOW_REF_COUNT).
+            if isdir && observed > 1 && inode.flags & iflags::INDEX != 0 && inode.links_count == 1 {
+                if writes {
+                    fixes.push((report.problems.len(), inum, observed as u16));
+                    report.push(
+                        4,
+                        "dir-link-overflow",
+                        Severity::Fixable,
+                        format!(
+                            "directory inode {inum} ref count set to overflow but could be exact value {observed}"
+                        ),
+                    );
+                }
+                continue;
+            }
+            fixes.push((report.problems.len(), inum, u16::try_from(observed).unwrap_or(u16::MAX)));
             report.push(
                 4,
                 "link-count-wrong",
@@ -2013,8 +2297,20 @@ async fn pass5_bitmaps<D: BlockDevice>(
     // scan, a block absent from `state.blocks` may still be a file's, so the
     // block bitmap and every count taken from it are reported and left as
     // they are. The inode side the same, on its own flag.
-    let fix_blocks = options.writes() && state.blocks_complete;
-    let fix_inodes = options.writes() && state.inodes_complete;
+    //
+    // Nor is a bitmap written through a descriptor pointer pass 0 found
+    // outside the filesystem, or onto a block something else also claims
+    // (e2fsck relocates the one and clones the other first, PR_0_BB_NOT_GROUP,
+    // PR_1_BB_CONFLICT): the write would land on the boot block or a file.
+    // Checked for every group before the first write, so a bad pointer in
+    // the last group does not leave the others rewritten and the descriptors
+    // unflushed.
+    let pointers_safe = !report.problems.iter().any(|p| p.code == "bad-desc-pointer")
+        && fs.group_descs().iter().all(|d| {
+            !state.duplicates.contains(&d.block_bitmap) && !state.duplicates.contains(&d.inode_bitmap)
+        });
+    let fix_blocks = options.writes() && state.blocks_complete && pointers_safe;
+    let fix_inodes = options.writes() && state.inodes_complete && pointers_safe;
     let held = |fix: bool, what: String| {
         if options.writes() && !fix {
             format!("{what}; not repaired, as pass 1 could not see every block and inode in use")
@@ -2058,8 +2354,13 @@ async fn pass5_bitmaps<D: BlockDevice>(
                 fixed,
             );
             if fixed {
-                let desc = fs.group_descs()[group as usize];
-                fs.write_block(desc.block_bitmap, &expected).await?;
+                // A computed bitmap that is wrong is written, and the group
+                // is no longer BLOCK_UNINIT (PR_5_BLOCK_UNINIT): leaving the
+                // flag would have the kernel compute the wrong one again.
+                let desc = &mut fs.group_descs_mut()[group as usize];
+                desc.flags &= !crate::structs::group_desc::bg_flags::BLOCK_UNINIT;
+                let at = desc.block_bitmap;
+                fs.write_block(at, &expected).await?;
             }
         }
 
@@ -2094,8 +2395,11 @@ async fn pass5_bitmaps<D: BlockDevice>(
                 fixed,
             );
             if fixed {
-                let desc = fs.group_descs()[group as usize];
-                fs.write_block(desc.inode_bitmap, &expected_inodes).await?;
+                // PR_5_INODE_UNINIT, as above.
+                let desc = &mut fs.group_descs_mut()[group as usize];
+                desc.flags &= !crate::structs::group_desc::bg_flags::INODE_UNINIT;
+                let at = desc.inode_bitmap;
+                fs.write_block(at, &expected_inodes).await?;
             }
         }
 
@@ -2147,16 +2451,18 @@ async fn pass5_bitmaps<D: BlockDevice>(
             let bb_len = (sb.clusters_per_group as usize).div_ceil(8);
             let ib_len = (sb.inodes_per_group as usize).div_ceil(8);
             let desc = &mut fs.group_descs_mut()[group as usize];
+            // `write_bitmaps` stamps no bitmap checksum on an uninitialised
+            // group: its bitmap is never written, and mke2fs leaves it 0.
             if fix_blocks {
                 desc.free_blocks_count = free_blocks;
-                if has_csum {
+                if has_csum && !desc.block_uninit() {
                     desc.block_bitmap_csum = csum::bitmap_csum(seed, &expected[..bb_len]);
                 }
             }
             if fix_inodes {
                 desc.free_inodes_count = free_inodes;
                 desc.used_dirs_count = used_dirs;
-                if has_csum {
+                if has_csum && !desc.inode_uninit() {
                     desc.inode_bitmap_csum =
                         csum::bitmap_csum(seed, &expected_inodes[..ib_len]);
                 }
@@ -3232,5 +3538,154 @@ mod tests {
         let found = codes(&report);
         assert!(found.contains(&"duplicate-cluster"), "{}", describe(&report));
         assert!(!found.contains(&"duplicate-block"), "{}", describe(&report));
+    }
+
+    // --- Audit, batch 1 (#63) ---
+
+    /// A descriptor whose `itable_unused` hides an inode a directory names
+    /// (PR_2_INOREF_IN_UNUSED): the inode pass 1 skipped is not freed, and a
+    /// repairing check corrects the descriptor and restarts, as e2fsck does.
+    /// It used to rewrite the bitmaps with lost+found's inode and blocks free.
+    #[tokio::test]
+    async fn an_inode_hidden_by_itable_unused_is_not_freed() {
+        let dev = formatted(Profile::Ext4, 16 * MIB).await;
+        let mut fs = Filesystem::open(&dev).await.unwrap();
+        let ipg = fs.superblock().inodes_per_group;
+        // lost+found is inode 11: say only 10 inodes were ever used, and
+        // make the free count agree so pass 0 has nothing to object to.
+        fs.group_descs_mut()[0].itable_unused = ipg - 10;
+        fs.group_descs_mut()[0].free_inodes_count = ipg - 10;
+        // The flush restamps the checksum: a buggy writer's descriptor,
+        // consistent with its wrong fields.
+        fs.flush_group_descs().await.unwrap();
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(codes(&report).contains(&"entry-in-unused-inodes"), "{}", describe(&report));
+        let report = check(&dev, &FsckOptions::repair()).await.unwrap();
+        assert!(!codes(&report).contains(&"block-bitmap-differs"), "{}", describe(&report));
+
+        let fs = Filesystem::open(&dev).await.unwrap();
+        assert!(fs.group_descs()[0].itable_unused <= ipg - 11, "{}", describe(&report));
+        let lf = fs.read_inode(11).await.unwrap();
+        assert_eq!(lf.links_count, 2);
+        let bitmap = fs.read_inode_bitmap(0).await.unwrap();
+        assert_ne!(bitmap[1] & (1 << 2), 0, "inode 11 freed");
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "after repair:\n{}", describe(&again));
+    }
+
+    /// `itable_unused` above the group's free inodes (PR_0_GDT_ITABLE_UNUSED)
+    /// is not skipped by: the whole table is read, and repair zeroes it.
+    #[tokio::test]
+    async fn an_impossible_itable_unused_is_not_trusted() {
+        let dev = formatted(Profile::Ext4, 16 * MIB).await;
+        let mut fs = Filesystem::open(&dev).await.unwrap();
+        let ipg = fs.superblock().inodes_per_group;
+        fs.group_descs_mut()[0].itable_unused = ipg - 5;
+        // The flush restamps the checksum: a buggy writer's descriptor,
+        // consistent with its wrong fields.
+        fs.flush_group_descs().await.unwrap();
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        let found = codes(&report);
+        assert!(found.contains(&"itable-unused-wrong"), "{}", describe(&report));
+        assert!(!found.contains(&"entry-points-at-free-inode"), "{}", describe(&report));
+        check(&dev, &FsckOptions::repair()).await.unwrap();
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "after repair:\n{}", describe(&again));
+    }
+
+    /// A reserved inode's blocks are claimed (e2fsck's check_blocks on every
+    /// inode below s_first_ino): a boot-loader inode's block is in use, not a
+    /// block pass 5 frees. ext2, so the bitmap edit needs no checksum.
+    #[tokio::test]
+    async fn a_reserved_inodes_blocks_are_in_use() {
+        let dev = formatted(Profile::Ext2, 16 * MIB).await;
+        let mut fs = Filesystem::open(&dev).await.unwrap();
+        let sb = fs.superblock().clone();
+        let last_group = sb.group_count() - 1;
+        let block = sb.blocks_count - 1;
+        let first = fs.group_first_block(last_group);
+
+        let mut bitmap = fs.read_block_bitmap(last_group).await.unwrap();
+        let bit = block - first;
+        assert_eq!(bitmap[(bit / 8) as usize] & (1 << (bit % 8)), 0, "block not free");
+        Filesystem::<&MemDevice>::set_bit(&mut bitmap, bit, true);
+        let at = fs.group_descs()[last_group as usize].block_bitmap;
+        fs.write_block(at, &bitmap).await.unwrap();
+        fs.group_descs_mut()[last_group as usize].free_blocks_count -= 1;
+        fs.flush_group_descs().await.unwrap();
+        fs.superblock_mut().free_blocks_count -= 1;
+        fs.flush_superblock().await.unwrap();
+
+        let mut boot = fs.read_inode(5).await.unwrap();
+        boot.block[..4].copy_from_slice(&(block as u32).to_le_bytes());
+        boot.blocks = sb.block_size() as u64 / 512;
+        fs.write_inode(5, &boot).await.unwrap();
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(report.is_clean(), "{}", describe(&report));
+    }
+
+    /// A directory's corrupt `i_size` neither hangs pass 2 nor hides names:
+    /// the mapped blocks are read, and repair sets the size from them
+    /// (PR_1_BAD_I_SIZE).
+    #[tokio::test]
+    async fn a_directory_size_past_its_blocks_is_repaired() {
+        let dev = formatted(Profile::Ext4, 16 * MIB).await;
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let mut root = fs.read_inode(ino::ROOT).await.unwrap();
+        let right = root.size;
+        root.size = 1 << 50;
+        fs.write_inode(ino::ROOT, &root).await.unwrap();
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(codes(&report).contains(&"dir-size-wrong"), "{}", describe(&report));
+        assert!(!codes(&report).contains(&"link-count-wrong"), "{}", describe(&report));
+        check(&dev, &FsckOptions::repair()).await.unwrap();
+        let fs = Filesystem::open(&dev).await.unwrap();
+        assert_eq!(fs.read_inode(ino::ROOT).await.unwrap().size, right);
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "after repair:\n{}", describe(&again));
+    }
+
+    /// An extent index pointing at itself is refused by depth, not walked
+    /// until memory runs out.
+    #[tokio::test]
+    async fn a_self_referencing_extent_index_is_refused() {
+        let dev = formatted(Profile::Ext4, 16 * MIB).await;
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let bs = fs.block_size() as usize;
+        let node_block = fs.superblock().blocks_count - 1;
+
+        let header = |entries: u16, max: u16, depth: u16| {
+            let mut h = [0u8; 12];
+            h[0..2].copy_from_slice(&0xf30au16.to_le_bytes());
+            h[2..4].copy_from_slice(&entries.to_le_bytes());
+            h[4..6].copy_from_slice(&max.to_le_bytes());
+            h[6..8].copy_from_slice(&depth.to_le_bytes());
+            h
+        };
+        let index = |leaf: u64| {
+            let mut e = [0u8; 12];
+            e[4..8].copy_from_slice(&(leaf as u32).to_le_bytes());
+            e
+        };
+        let max = ((bs - 12) / 12) as u16;
+        let mut node = vec![0u8; bs];
+        node[..12].copy_from_slice(&header(max, max, 1));
+        for i in 0..max as usize {
+            node[12 + i * 12..24 + i * 12].copy_from_slice(&index(node_block));
+        }
+        fs.write_block(node_block, &node).await.unwrap();
+
+        let mut root = fs.read_inode(ino::ROOT).await.unwrap();
+        root.block = [0; 60];
+        root.block[..12].copy_from_slice(&header(1, 4, 1));
+        root.block[12..24].copy_from_slice(&index(node_block));
+        fs.write_inode(ino::ROOT, &root).await.unwrap();
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(codes(&report).contains(&"unwalkable-block-map"), "{}", describe(&report));
     }
 }

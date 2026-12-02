@@ -602,11 +602,16 @@ impl<D: BlockDevice> Filesystem<D> {
         inode: &Inode,
         visit: &mut impl FnMut(BlockRef),
     ) -> Result<()> {
-        // (buffer, node capacity in bytes, depth)
-        let mut stack: Vec<(Vec<u8>, usize)> = vec![(inode.block.to_vec(), extent::INLINE_LEN)];
+        // (buffer, node capacity in bytes, the depth it must have: `None` for
+        // the root). The depth falls by one per level and the root's is at
+        // most EXT4_MAX_EXTENT_DEPTH, so an index pointing back up the tree
+        // is refused and the stack holds at most five nodes' children
+        // (`ext2fs_extent_get` EXTENT_DOWN).
+        let mut stack: Vec<(Vec<u8>, usize, Option<u16>)> =
+            vec![(inode.block.to_vec(), extent::INLINE_LEN, None)];
         let mut guard = 0u32;
 
-        while let Some((node, space)) = stack.pop() {
+        while let Some((node, space, want)) = stack.pop() {
             guard += 1;
             if guard > 1_000_000 {
                 return Err(Error::corrupt(
@@ -615,6 +620,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 ));
             }
             let header = ExtentHeader::decode(&node)?;
+            check_extent_depth(header.depth, want)?;
             let max = ExtentHeader::max_entries(space, false);
             if header.entries > max {
                 return Err(Error::corrupt(
@@ -642,7 +648,7 @@ impl<D: BlockDevice> Filesystem<D> {
                         kind: BlockKind::Metadata,
                     });
                     let child = self.read_block(idx.leaf).await?;
-                    stack.push((child, self.block_size() as usize));
+                    stack.push((child, self.block_size() as usize, Some(header.depth - 1)));
                 }
             }
         }
@@ -674,11 +680,13 @@ impl<D: BlockDevice> Filesystem<D> {
         }
 
         let mut bad = Vec::new();
-        // (node bytes, the block it came from — `None` for the inline root)
-        let mut stack: Vec<(Vec<u8>, Option<u64>)> = vec![(inode.block.to_vec(), None)];
+        // (node bytes, the block it came from — `None` for the inline root —
+        // and the depth it must have), bounded as `walk_extents` is.
+        let mut stack: Vec<(Vec<u8>, Option<u64>, Option<u16>)> =
+            vec![(inode.block.to_vec(), None, None)];
         let mut guard = 0u32;
 
-        while let Some((node, from)) = stack.pop() {
+        while let Some((node, from, want)) = stack.pop() {
             guard += 1;
             if guard > 1_000_000 {
                 return Err(Error::corrupt(
@@ -687,6 +695,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 ));
             }
             let header = ExtentHeader::decode(&node)?;
+            check_extent_depth(header.depth, want)?;
 
             if let Some(block) = from {
                 let at = extent::tail_offset(header.max);
@@ -726,7 +735,7 @@ impl<D: BlockDevice> Filesystem<D> {
                 let at = extent::HEADER_LEN + i * extent::ENTRY_LEN;
                 let idx = ExtentIdx::decode(&node[at..at + extent::ENTRY_LEN]);
                 let child = self.read_block(idx.leaf).await?;
-                stack.push((child, Some(idx.leaf)));
+                stack.push((child, Some(idx.leaf), Some(header.depth - 1)));
             }
         }
         Ok(bad)
@@ -957,8 +966,7 @@ impl<D: BlockDevice> Filesystem<D> {
         if !inode.is_dir() {
             return Err(Error::corrupt("inode", "not a directory"));
         }
-        let block_size = self.block_size() as u64;
-        let blocks = inode.size.div_ceil(block_size);
+        let blocks = self.mapped_blocks_in_size(inode).await?;
 
         let mut out = Vec::new();
         for logical in 0..blocks {
@@ -1032,6 +1040,16 @@ impl<D: BlockDevice> Filesystem<D> {
         if htree::count_offset(&root, block_size) != Some(htree::ROOT_COUNT_OFFSET) {
             return Ok(None);
         }
+        // What this hash walk cannot answer is answered by the linear scan,
+        // never by "not found": a casefolded directory (its names are hashed
+        // folded), a hash version ext2fs does not know, or a tree deeper
+        // than one index level (`largedir`), as `ext2fs_link` refuses them.
+        if dir.flags & crate::structs::inode::iflags::CASEFOLD != 0
+            || htree::root_hash_version(&root) > htree::version::TEA_UNSIGNED
+            || htree::indirect_levels(&root) > 1
+        {
+            return Ok(None);
+        }
 
         // The root records which hash it was built with; the superblock's
         // flags say which signedness convention that hash used.
@@ -1041,7 +1059,8 @@ impl<D: BlockDevice> Filesystem<D> {
         // Descend to the block whose index covers this hash.
         let mut node = root;
         let mut offset = htree::ROOT_COUNT_OFFSET;
-        if htree::indirect_levels(&node) > 0 {
+        let node_is_interior = htree::indirect_levels(&node) > 0;
+        if node_is_interior {
             let chosen = htree::find(&node, offset, hash)?;
             let (_, child) = htree::entry(&node, offset, chosen);
             let Some(physical) = self.resolve_block(dir, child as u64).await? else {
@@ -1075,7 +1094,10 @@ impl<D: BlockDevice> Filesystem<D> {
 
             at += 1;
             if at >= count {
-                return Ok(Some(None));
+                // A run of equal hashes can continue into the next interior
+                // node's first leaf, which this walk does not reach: let the
+                // linear scan decide rather than answer "absent".
+                return Ok(if node_is_interior { None } else { Some(None) });
             }
             let (next, _) = htree::entry(&node, offset, at);
             if next & 1 == 0 {
@@ -1097,10 +1119,33 @@ impl<D: BlockDevice> Filesystem<D> {
         Ok(Some(inum))
     }
 
+    /// The logical blocks worth reading for a directory: those inside
+    /// `i_size`, and no further than the last block the inode maps. A corrupt
+    /// `i_size` of 2^60 would otherwise be 2^48 lookups of nothing;
+    /// `ext2fs_dir_iterate` walks the map, not the size.
+    async fn mapped_blocks_in_size(&self, inode: &Inode) -> Result<u64> {
+        let mut last: Option<u64> = None;
+        self.walk_blocks(inode, |b| {
+            if let Some(l) = b.logical {
+                last = Some(last.map_or(l, |m| m.max(l)));
+            }
+        })
+        .await?;
+        let in_size = inode.size.div_ceil(self.block_size() as u64);
+        Ok(last.map_or(0, |l| (l + 1).min(in_size)))
+    }
+
     /// Read a whole file.
+    ///
+    /// A size past what memory can hold is an error, not an abort: `i_size`
+    /// comes from the disk.
     pub async fn read_file(&self, inode: &Inode) -> Result<Vec<u8>> {
         let block_size = self.block_size() as u64;
-        let mut out = Vec::with_capacity(inode.size as usize);
+        let len = usize::try_from(inode.size)
+            .map_err(|_| Error::corrupt("inode", "file larger than memory"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| Error::corrupt("inode", "file larger than memory"))?;
         let blocks = inode.size.div_ceil(block_size);
 
         for logical in 0..blocks {
@@ -1162,16 +1207,64 @@ impl<D: BlockDevice> Filesystem<D> {
         bitmap
     }
 
+    /// Whether group `group`'s descriptor checksum matches its contents
+    /// (`ext2fs_group_desc_csum_verify`).
+    pub fn group_desc_csum_ok(&self, group: u32) -> bool {
+        let Some(desc) = self.group_descs.get(group as usize) else {
+            return false;
+        };
+        if self.csum_scheme == GroupDescCsum::None {
+            return true;
+        }
+        let desc_size = self.superblock.desc_size() as usize;
+        let mut buf = vec![0u8; desc_size];
+        desc.encode_into(&mut buf, desc_size);
+        desc.checksum
+            == csum::group_desc_csum(
+                self.csum_scheme,
+                self.csum_seed,
+                &self.superblock.uuid,
+                group,
+                &buf,
+            )
+    }
+
     /// Read a group's block bitmap.
     ///
-    /// A `BLOCK_UNINIT` group's bitmap is computed, not read — see
-    /// [`Filesystem::uninit_bitmap`].
+    /// A `BLOCK_UNINIT` group's bitmap is computed, not read, as
+    /// `read_bitmaps` and `mark_uninit_bg_group_blocks` compute it: nothing
+    /// in use but the group's own superblock and descriptor copies and
+    /// whichever of its own bitmaps and inode table lie inside it. The flag
+    /// is believed only from a descriptor whose checksum verifies; otherwise
+    /// the block on disk is read.
     pub async fn read_block_bitmap(&self, group: u32) -> Result<Vec<u8>> {
         let desc = self.group_descs.get(group as usize).ok_or_else(|| {
             Error::corrupt("group descriptor", format!("no group {group}"))
         })?;
-        if desc.block_uninit() && self.csum_scheme != GroupDescCsum::None {
-            return Ok(self.uninit_bitmap(self.superblock.clusters_per_group));
+        if desc.block_uninit()
+            && self.csum_scheme != GroupDescCsum::None
+            && self.group_desc_csum_ok(group)
+        {
+            let mut bitmap = self.uninit_bitmap(self.superblock.clusters_per_group);
+            let first = self.group_first_block(group);
+            let end = first + self.superblock.blocks_per_group as u64;
+            let bits = self.superblock.cluster_bits();
+            let mut mark = |start: u64, len: u64| {
+                for b in start.max(first)..(start.saturating_add(len)).min(end) {
+                    let bit = (b - first) >> bits;
+                    bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
+                }
+            };
+            mark(first, self.super_overhead(group) as u64);
+            if desc.inode_table != 0 {
+                mark(desc.inode_table, self.superblock.itable_blocks_per_group() as u64);
+            }
+            for blk in [desc.block_bitmap, desc.inode_bitmap] {
+                if blk != 0 {
+                    mark(blk, 1);
+                }
+            }
+            return Ok(bitmap);
         }
         self.read_block(desc.block_bitmap).await
     }
@@ -1184,7 +1277,10 @@ impl<D: BlockDevice> Filesystem<D> {
         let desc = self.group_descs.get(group as usize).ok_or_else(|| {
             Error::corrupt("group descriptor", format!("no group {group}"))
         })?;
-        if desc.inode_uninit() && self.csum_scheme != GroupDescCsum::None {
+        if desc.inode_uninit()
+            && self.csum_scheme != GroupDescCsum::None
+            && self.group_desc_csum_ok(group)
+        {
             return Ok(self.uninit_bitmap(self.superblock.inodes_per_group));
         }
         self.read_block(desc.inode_bitmap).await
@@ -1240,6 +1336,23 @@ impl<D: BlockDevice> Filesystem<D> {
 /// Number of block pointers in an inode. Re-exported for callers building maps.
 pub const INODE_POINTERS: usize = N_BLOCKS;
 
+
+/// An extent node's depth against what its place in the tree requires: the
+/// root at most `EXT4_MAX_EXTENT_DEPTH`, every child one below its parent
+/// (`ext2fs_extent_get`'s EXTENT_DOWN refuses to go past the root's depth).
+fn check_extent_depth(depth: u16, want: Option<u16>) -> Result<()> {
+    match want {
+        None if depth > extent::MAX_DEPTH => Err(Error::corrupt(
+            "extent tree",
+            format!("tree depth {depth} is past the most there can be ({})", extent::MAX_DEPTH),
+        )),
+        Some(want) if depth != want => Err(Error::corrupt(
+            "extent tree",
+            format!("node at depth {depth}, expected {want}"),
+        )),
+        _ => Ok(()),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -190,10 +190,15 @@ impl Ext4 {
 
     /// Read one inode by number.
     pub fn read_inode(&self, dev: &impl BlockReader, ino: u32) -> Result<Inode> {
-        if ino == 0 {
-            return Err(Error::corrupt("ext4 read", "inode 0 does not exist"));
+        // `ext2fs_read_inode`: EXT2_ET_BAD_INODE_NUM past `s_inodes_count`,
+        // as `Filesystem::inode_location` refuses it.
+        if ino == 0 || ino > self.sb.inodes_count {
+            return Err(Error::corrupt("ext4 read", "inode number out of range"));
         }
         let group = (ino - 1) / self.inodes_per_group;
+        if group >= self.sb.group_count() {
+            return Err(Error::corrupt("ext4 read", "inode number out of range"));
+        }
         let index = ((ino - 1) % self.inodes_per_group) as u64;
         let gd = self.read_group_desc(dev, group)?;
         let table = gd.inode_table * self.block_size;
@@ -216,7 +221,7 @@ impl Ext4 {
             ));
         }
         let mut out = Vec::new();
-        self.walk_extents(dev, &inode.block, &mut out, 0)?;
+        self.walk_extents(dev, &inode.block, &mut out, None)?;
         out.sort_by_key(|e| e.block);
         Ok(out)
     }
@@ -226,14 +231,22 @@ impl Ext4 {
         dev: &impl BlockReader,
         node: &[u8],
         out: &mut Vec<Extent>,
-        depth: u32,
+        want: Option<u16>,
     ) -> Result<()> {
-        // A malformed tree must not become unbounded recursion in firmware.
-        if depth > 5 {
-            return Err(Error::corrupt("ext4 read", "extent tree deeper than 5 levels"));
-        }
         // `ExtentHeader::decode` validates the magic itself.
         let hdr = ExtentHeader::decode(node)?;
+        // A malformed tree must not become unbounded recursion in firmware:
+        // the root at most EXT4_MAX_EXTENT_DEPTH deep, and each child exactly
+        // one level below its parent, as `Filesystem` walks it.
+        match want {
+            None if hdr.depth > crate::structs::extent::MAX_DEPTH => {
+                return Err(Error::corrupt("ext4 read", "extent tree deeper than 5 levels"));
+            }
+            Some(want) if hdr.depth != want => {
+                return Err(Error::corrupt("ext4 read", "extent node at the wrong depth"));
+            }
+            _ => {}
+        }
 
         let entries = hdr.entries as usize;
         if hdr.depth == 0 {
@@ -255,7 +268,7 @@ impl Ext4 {
             let idx = ExtentIdx::decode(&node[at..at + 12]);
             let mut child = vec![0u8; self.block_size as usize];
             read_exact(dev, idx.leaf * self.block_size, &mut child)?;
-            self.walk_extents(dev, &child, out, depth + 1)?;
+            self.walk_extents(dev, &child, out, Some(hdr.depth - 1))?;
         }
         Ok(())
     }
@@ -263,7 +276,14 @@ impl Ext4 {
     /// Read a whole file by inode.
     pub fn read_inode_data(&self, dev: &impl BlockReader, inode: &Inode) -> Result<Vec<u8>> {
         let size = inode.size;
-        let mut out = vec![0u8; size as usize];
+        // A corrupt or very large `i_size` is an error, not an allocation
+        // failure that aborts the firmware.
+        let len = usize::try_from(size)
+            .map_err(|_| Error::corrupt("ext4 read", "file larger than memory"))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| Error::corrupt("ext4 read", "file larger than memory"))?;
+        out.resize(len, 0);
         for e in self.extents_of(dev, inode)? {
             let start = e.block as u64 * self.block_size;
             if start >= size {
@@ -293,14 +313,28 @@ impl Ext4 {
     /// bytes as part of it (finding `e829f511800a`); a malformed entry now
     /// fails the read as corruption rather than resolving a name that is not
     /// there.
+    ///
+    /// Only the blocks the directory maps inside `i_size` are read, as
+    /// `ext2fs_dir_iterate` visits them: a hole or an unwritten extent holds
+    /// no entries (`Filesystem::read_dir` skips them too).
     pub fn read_dir(&self, dev: &impl BlockReader, dir: &Inode) -> Result<Vec<(Vec<u8>, u32)>> {
-        let data = self.read_inode_data(dev, dir)?;
+        let blocks_in_size = dir.size.div_ceil(self.block_size);
         let mut out = Vec::new();
-        for block in data.chunks(self.block_size as usize) {
-            for entry in dirent::parse_block(block)? {
-                // Holes and the checksum tail (inode 0) are not names.
-                if entry.inode != 0 && !entry.name.is_empty() {
-                    out.push((entry.name, entry.inode));
+        let mut block = vec![0u8; self.block_size as usize];
+        for e in self.extents_of(dev, dir)? {
+            if e.is_uninit() {
+                continue;
+            }
+            for k in 0..e.effective_len() as u64 {
+                if e.block as u64 + k >= blocks_in_size {
+                    break;
+                }
+                read_exact(dev, (e.start + k) * self.block_size, &mut block)?;
+                for entry in dirent::parse_block(&block)? {
+                    // The checksum tail (inode 0) is not a name.
+                    if entry.inode != 0 && !entry.name.is_empty() {
+                        out.push((entry.name, entry.inode));
+                    }
                 }
             }
         }
