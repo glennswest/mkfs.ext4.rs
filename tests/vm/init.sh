@@ -239,7 +239,9 @@ for case in \
     "ext4-2g-meta_bg:2G:ext4:-t ext4 -O meta_bg,^resize_inode" \
     "ext4-1g-orphan_file:1G:ext4:-t ext4 -O orphan_file" \
     "ext4-1g-i128:1G:ext4:-t ext4 -I 128 -L kernel" \
-    "ext4-64g-lazy:64G:ext4:-t ext4 --lazy-itable-init --zeroed-medium"
+    "ext4-64g-lazy:64G:ext4:-t ext4 --lazy-itable-init --zeroed-medium" \
+    "ext4-2g-bigalloc:2G:ext4:-t ext4 -O bigalloc --zeroed-medium" \
+    "ext4-6g-bigalloc-16k:6G:ext4:-t ext4 -O bigalloc -C 16K --zeroed-medium"
 do
     name=${case%%:*}; rest=${case#*:}
     size=${rest%%:*}; rest=${rest#*:}

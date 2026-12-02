@@ -13,7 +13,8 @@
 //!
 //! `--features SPEC` passes `mke2fs -O` syntax on (`meta_bg,^resize_inode`
 //! for #30). Besides the bytes stored, the bytes handed to `write_at` are
-//! counted: what the device was asked to write.
+//! counted: what the device was asked to write. `--cluster-size BYTES`
+//! formats with `bigalloc` and that cluster size (#12).
 //!
 //! `--check` after the size runs a forced check (`e2fsck -fn`) of the result
 //! and exits non-zero unless it is clean (#9), then prints the peak RSS again:
@@ -139,9 +140,15 @@ async fn main() -> anyhow::Result<()> {
         .iter()
         .position(|a| a == "--features")
         .and_then(|i| args.get(i + 1).cloned());
+    let cluster_size: Option<u32> = args
+        .iter()
+        .position(|a| a == "--cluster-size")
+        .and_then(|i| args.get(i + 1))
+        .map(|c| c.parse())
+        .transpose()?;
     let tib: u64 = args
         .first()
-        .ok_or_else(|| anyhow::anyhow!("usage: formatscale TIB [--check] [--features SPEC]"))?
+        .ok_or_else(|| anyhow::anyhow!("usage: formatscale TIB [--check] [--features SPEC] [--cluster-size BYTES]"))?
         .parse()?;
     let dev = SparseDevice {
         size: tib << 40,
@@ -151,8 +158,16 @@ async fn main() -> anyhow::Result<()> {
     let mut params = Params::new(Profile::Ext4)
         .lazy_itable_init(true)
         .zeroed_medium(true);
-    if let Some(spec) = &features {
+    let spec = match (&features, cluster_size) {
+        (Some(f), Some(_)) => Some(format!("{f},bigalloc")),
+        (None, Some(_)) => Some("bigalloc".to_string()),
+        (f, None) => f.clone(),
+    };
+    if let Some(spec) = &spec {
         params = params.features(spec.clone());
+    }
+    if let Some(c) = cluster_size {
+        params = params.cluster_size(c);
     }
 
     let started = Instant::now();
@@ -164,7 +179,10 @@ async fn main() -> anyhow::Result<()> {
     let written = dev.written.load(Ordering::Relaxed);
     println!(
         "{tib} TiB{}: {} groups, {} inodes ({} per group), {:.1} s, written {} bytes, stored {:.1} MiB, peak RSS {:.1} MiB, RSS - stored {:.1} MiB",
-        features.as_deref().map(|f| format!(" -O {f}")).unwrap_or_default(),
+        spec.as_deref()
+            .map(|f| format!(" -O {f}"))
+            .unwrap_or_default()
+            + &cluster_size.map(|c| format!(" -C {c}")).unwrap_or_default(),
         report.group_count,
         report.inodes_count,
         report.inodes_count / report.group_count,

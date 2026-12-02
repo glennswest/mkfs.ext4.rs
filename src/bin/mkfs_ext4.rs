@@ -69,6 +69,11 @@ struct Args {
     #[arg(short = 'g')]
     blocks_per_group: Option<u32>,
 
+    /// Cluster size in bytes under `-O bigalloc` (a k/m/g suffix names its
+    /// unit), as `mke2fs -C`. 16 blocks when not given.
+    #[arg(short = 'C')]
+    cluster_size: Option<String>,
+
     /// Groups per flex group.
     #[arg(short = 'G')]
     flex_bg_size: Option<u32>,
@@ -110,6 +115,33 @@ struct Args {
     /// Say less.
     #[arg(short = 'q', long)]
     quiet: bool,
+}
+
+/// `mke2fs -C`: `parse_num_blocks2(arg, -1)`, bytes with an optional
+/// `k`/`m`/`g`/`t` (or `s`, sectors) suffix, then `invalid cluster size`
+/// unless above 1 KiB and at most 512 MiB.
+fn parse_cluster_size(arg: &str) -> anyhow::Result<u32> {
+    let (digits, scale) = match arg.char_indices().last() {
+        Some((i, c)) if !c.is_ascii_digit() => {
+            let scale: u64 = match c {
+                's' => 512,
+                'k' | 'K' => 1 << 10,
+                'm' | 'M' => 1 << 20,
+                'g' | 'G' => 1 << 30,
+                't' | 'T' => 1 << 40,
+                _ => anyhow::bail!("invalid cluster size - {arg}"),
+            };
+            (&arg[..i], scale)
+        }
+        _ => (arg, 1),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&n| n > 1024 && n <= 512 << 20)
+        .map(|n| n as u32)
+        .ok_or_else(|| anyhow::anyhow!("invalid cluster size - {arg}"))
 }
 
 fn parse_uuid(s: &str) -> anyhow::Result<[u8; 16]> {
@@ -168,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
     params.reserved_percent = args.reserved_percent;
     params.label = args.label;
     params.blocks_per_group = args.blocks_per_group;
+    params.cluster_size = args.cluster_size.as_deref().map(parse_cluster_size).transpose()?;
     params.flex_bg_size = args.flex_bg_size;
     params.feature_spec = args.features;
     params.mkfs_time = args.mkfs_time;
@@ -237,6 +270,10 @@ async fn main() -> anyhow::Result<()> {
         println!("Inodes:               {}", geom.inodes_count);
         println!("Block groups:         {}", geom.group_count);
         println!("Blocks per group:     {}", geom.blocks_per_group);
+        if geom.cluster_ratio() > 1 {
+            println!("Cluster size:         {}", 1024u64 << geom.log_cluster_size);
+            println!("Clusters per group:   {}", geom.clusters_per_group);
+        }
         println!("Inodes per group:     {}", geom.inodes_per_group);
         println!("Reserved GDT blocks:  {}", geom.reserved_gdt_blocks);
         println!("Features:             {}", geom.features.to_spec());
