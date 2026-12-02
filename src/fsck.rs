@@ -411,6 +411,21 @@ pub async fn check_opened<D: BlockDevice>(
     let mut report = FsckReport::default();
     let now = unix_now();
 
+    // Journal replay can write before pass 0. Refuse all writes when the
+    // primary checksum is bad and no valid backup can establish its layout.
+    if options.writes() && fs.superblock().has_metadata_csum() {
+        let raw = fs.read_superblock_raw().await?;
+        if !fs.superblock().verify_checksum(&raw)
+            && !valid_matching_superblock_backup(fs).await?
+        {
+            report.inodes_count = fs.superblock().inodes_count;
+            report.blocks_count = fs.superblock().blocks_count;
+            report.push(0, "superblock-csum", Severity::Serious,
+                "superblock checksum does not match its contents; no matching valid backup".into());
+            return Ok(report);
+        }
+    }
+
     // e2fsck_check_ext3_journal and the replay come before anything else
     // reads the metadata: the journal may hold newer copies of any of it.
     let stop = journal_stage(fs, options, &mut report).await?;
@@ -423,6 +438,15 @@ pub async fn check_opened<D: BlockDevice>(
     let mut state = ScanState::new(fs);
 
     pass0_superblock(fs, &mut report, &mut state).await?;
+    // Do not write through a primary whose checksum failed unless a valid
+    // backup confirms its layout. Even the ordinary end-of-check superblock
+    // flush would silently restamp an untrusted primary.
+    if options.writes()
+        && report.problems.iter().any(|p| p.code == "superblock-csum")
+        && !valid_matching_superblock_backup(fs).await?
+    {
+        return Ok(report);
+    }
     // Geometry no pass can walk — every later one sizes inode tables and
     // bitmaps from it, and a zero divides (#41). `open` refuses it already;
     // this is for a handle whose superblock was changed after it opened.
@@ -487,6 +511,11 @@ pub async fn check_opened<D: BlockDevice>(
     pass5_bitmaps(fs, &mut report, &mut state, options).await?;
 
     if options.writes() {
+        // The validated backup vouches for the primary's layout; dynamic
+        // fields (including s_state) may differ, so restamp after the scan.
+        if let Some(index) = report.problems.iter().position(|p| p.code == "superblock-csum") {
+            report.problems[index].fixed = true;
+        }
         // What e2fsck writes at the end of every full check it may write to:
         // valid if nothing is left wrong, not valid otherwise, and the check
         // recorded, which is what makes the next run skip it.
@@ -820,6 +849,42 @@ async fn backup_superblock_differs<D: BlockDevice>(fs: &Filesystem<D>) -> Result
             || backup.blocks_count != sb.blocks_count
             || backup.inodes_count != sb.inodes_count
             || backup.uuid != sb.uuid);
+    }
+    Ok(false)
+}
+
+/// A checksum-valid backup that vouches for the primary's immutable layout.
+/// The first backup is not necessarily current for state, counters or time.
+async fn valid_matching_superblock_backup<D: BlockDevice>(fs: &Filesystem<D>) -> Result<bool> {
+    let sb = fs.superblock();
+    for group in 1..fs.group_count() {
+        if !fs.group_has_super(group) {
+            continue;
+        }
+        let block = fs.read_block(fs.group_first_block(group)).await?;
+        let Ok(backup) = Superblock::decode(&block[..SUPERBLOCK_LEN]) else {
+            continue;
+        };
+        if !backup.verify_checksum(&block[..SUPERBLOCK_LEN]) || backup.block_group_nr as u32 != group {
+            continue;
+        }
+        if backup.uuid == sb.uuid
+            && backup.blocks_count == sb.blocks_count
+            && backup.inodes_count == sb.inodes_count
+            && backup.first_data_block == sb.first_data_block
+            && backup.log_block_size == sb.log_block_size
+            && backup.blocks_per_group == sb.blocks_per_group
+            && backup.inodes_per_group == sb.inodes_per_group
+            && backup.inode_size == sb.inode_size
+            && backup.desc_size() == sb.desc_size()
+            && backup.feature_compat == sb.feature_compat
+            && backup.feature_incompat.difference(IncompatFeatures::EXTENTS | IncompatFeatures::RECOVER)
+                == sb.feature_incompat.difference(IncompatFeatures::EXTENTS | IncompatFeatures::RECOVER)
+            && backup.feature_ro_compat.difference(RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK)
+                == sb.feature_ro_compat.difference(RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK)
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

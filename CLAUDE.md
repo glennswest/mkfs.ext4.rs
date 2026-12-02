@@ -59,7 +59,7 @@ to point at, not an open-ended guess about feature flags.
 
 - [ ] Issue #58 (P1): repair a primary metadata checksum mismatch in `-y`
       after verifying a checksum-valid backup has matching filesystem geometry
-      and identity, and after the other fsck passes show no remaining errors.
+      and identity. Refuse writes if no matching backup can be found.
       Keep `-n` read-only; cover both on a disposable block device with a
       mounted file read after repair. Build and run the kernel VM once for the
       complete change.

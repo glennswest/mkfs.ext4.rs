@@ -109,6 +109,46 @@ mounted_target_guard() {
 
 mounted_target_guard
 
+# #58: reproduce the offline repair on a disposable block device, with a
+# previously written file proving that the repaired volume still mounts.
+superblock_checksum_repair() {
+    local img=/work/checksum-repair.img loop rc
+    truncate -s 256M "$img" || fail "checksum repair: truncate"
+    mkfs-ext4 -q --no-journal "$img" >/work/err 2>&1 || fail "checksum repair: mkfs: $(cat /work/err)"
+    loop=$(losetup -f) || fail "checksum repair: no loop device"
+    losetup "$loop" "$img" || fail "checksum repair: attach"
+    mount -t ext4 "$loop" /mnt || fail "checksum repair: first mount"
+    echo 'persisted before repair' > /mnt/checksum-probe || fail "checksum repair: first write"
+    sync
+    umount /mnt || fail "checksum repair: first unmount"
+    # s_state at 1024 + 0x3a; change its bytes without restamping s_checksum.
+    printf '\000\000' | dd of="$loop" bs=1 seek=1082 conv=notrunc 2>/work/err \
+        || fail "checksum repair: corrupt state: $(cat /work/err)"
+    cp "$img" /work/checksum-before-no.img || fail "checksum repair: snapshot"
+    fsck-ext4 -fn "$loop" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -eq 4 ] || fail "checksum repair: -fn exit $rc"
+    grep -q 'superblock checksum does not match' /work/check.log \
+        || fail "checksum repair: -fn missed checksum"
+    cmp -s "$img" /work/checksum-before-no.img || fail "checksum repair: -fn wrote"
+    fsck-ext4 -fy "$loop" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] || fail "checksum repair: -fy exit $rc"
+    grep -q 'FIXED \[pass 0\] superblock checksum' /work/check.log \
+        || fail "checksum repair: -fy did not report checksum fix"
+    fsck-ext4 -fn "$loop" >/work/check.log 2>&1 \
+        || fail "checksum repair: final fsck: $(cat /work/check.log)"
+    mount -t ext4 "$loop" /mnt || fail "checksum repair: second mount"
+    [ "$(cat /mnt/checksum-probe)" = 'persisted before repair' ] \
+        || fail "checksum repair: persisted file changed"
+    umount /mnt || fail "checksum repair: second unmount"
+    losetup -d "$loop" || fail "checksum repair: detach"
+    rm -f "$img" /work/checksum-before-no.img
+    say "checksum repair: -fn read-only, -fy fixed checksum, fsck clean, mounted file persisted"
+}
+
+superblock_checksum_repair
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \

@@ -3,6 +3,13 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+### 2026-12-02
+- **fix(fsck):** `-fy` repairs a primary superblock checksum mismatch when a
+  checksum-valid backup confirms its identity and layout; without one it
+  writes nothing and exits 4. `-fn` remains read-only, and serious findings
+  no longer advertise `-y` as a guaranteed repair. The disposable block-device
+  VM checks a persisted file after repair (#58).
+
 ### 2026-12-01
 - **docs:** Remove unverified e2fsprogs 1.47.4 behavior claims from the
   October and November research notes; retain the upstream release-note link

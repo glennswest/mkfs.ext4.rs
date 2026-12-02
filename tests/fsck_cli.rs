@@ -10,12 +10,14 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
+use std::os::unix::fs::FileExt;
 
 use mkfs_ext4::device::FileDevice;
 use mkfs_ext4::format::format;
 use mkfs_ext4::fs::Filesystem;
 use mkfs_ext4::params::{Params, Profile};
 use mkfs_ext4::structs::superblock::ino;
+use mkfs_ext4::structs::superblock::{Superblock, SUPERBLOCK_LEN};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -182,4 +184,55 @@ async fn preen_stops_on_what_needs_a_person_and_exits_4() {
         "{}",
         text(&out)
     );
+}
+
+#[tokio::test]
+async fn a_corrupt_primary_checksum_is_read_only_then_repaired_with_a_valid_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checksum.img");
+    let dev = FileDevice::create(&path, 256 * MIB).await.unwrap();
+    format(&dev, &Params::new(Profile::Ext4)).await.unwrap();
+    drop(dev);
+    let img = path.to_str().unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut original = [0u8; SUPERBLOCK_LEN];
+    file.read_at(&mut original, 1024).unwrap();
+    let mut damaged = original;
+    damaged[0x3a] = 0;
+    damaged[0x3b] = 0;
+    file.write_at(&damaged, 1024).unwrap();
+
+    let out = fsck(&["-fn", img]);
+    assert_eq!(code(&out), 4, "{}", text(&out));
+    assert!(text(&out).contains("superblock checksum"), "{}", text(&out));
+    let mut after_no = [0u8; SUPERBLOCK_LEN];
+    file.read_at(&mut after_no, 1024).unwrap();
+    assert_eq!(after_no, damaged);
+
+    let out = fsck(&["-fy", img]);
+    assert_eq!(code(&out), 1, "{}", text(&out));
+    assert!(text(&out).contains("FIXED [pass 0] superblock checksum"), "{}", text(&out));
+    let mut repaired = [0u8; SUPERBLOCK_LEN];
+    file.read_at(&mut repaired, 1024).unwrap();
+    let sb = Superblock::decode(&repaired).unwrap();
+    assert!(sb.verify_checksum(&repaired));
+    let out = fsck(&["-fn", img]);
+    assert_eq!(code(&out), 0, "{}", text(&out));
+
+    // A bad backup must not license restamping the primary: -y leaves the
+    // damaged bytes alone and reports that recovery needs another tool.
+    let mut damaged_again = repaired;
+    damaged_again[0x3a] = 0;
+    damaged_again[0x3b] = 0;
+    file.write_at(&damaged_again, 1024).unwrap();
+    let backup_at = sb.blocks_per_group as u64 * sb.block_size() as u64;
+    let mut backup_csum_byte = [0u8; 1];
+    file.read_at(&mut backup_csum_byte, backup_at + 0x3fc).unwrap();
+    backup_csum_byte[0] ^= 0xff;
+    file.write_at(&backup_csum_byte, backup_at + 0x3fc).unwrap();
+    let out = fsck(&["-fy", img]);
+    assert_eq!(code(&out), 4, "{}", text(&out));
+    let mut after_refusal = [0u8; SUPERBLOCK_LEN];
+    file.read_at(&mut after_refusal, 1024).unwrap();
+    assert_eq!(after_refusal, damaged_again);
 }

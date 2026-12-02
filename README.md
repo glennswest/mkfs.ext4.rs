@@ -90,6 +90,11 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   reached — and, on a read-only check, for a journal that needs recovery or
   orphans still to release (`e2fsck -n` calls those clean); `fsck-ext4`
   then prints `DEVICE <reason>, check forced.` before the passes run.
+  With `metadata_csum`, `-y` repairs a primary superblock checksum mismatch
+  after a checksum-valid backup confirms the filesystem identity and layout;
+  a missing or mismatched backup leaves the primary unchanged and exits 4.
+  `-n` reports the mismatch without writing. A serious finding does not
+  promise that `-y` can repair it.
 
   Before anything else, a check that may write (`-y`, `-p`) does what
   `e2fsck` does first: it **replays the journal** (`DEVICE: recovering

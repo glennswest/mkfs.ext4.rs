@@ -239,7 +239,11 @@ async fn run(args: &Args) -> i32 {
     if args.verbose {
         println!("{} directories", report.directories);
     }
-    if report.unfixed().next().is_some() && !args.yes && !args.preen {
+    if report.unfixed().next().is_some()
+        && !args.yes
+        && !args.preen
+        && report.unfixed().all(|p| p.severity == Severity::Fixable)
+    {
         println!("\nRun with -y to repair.");
     }
 
