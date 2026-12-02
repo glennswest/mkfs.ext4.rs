@@ -694,10 +694,17 @@ impl Superblock {
         self.first_data_block as u64 + group as u64 * self.blocks_per_group as u64
     }
 
-    /// Whether `group` carries a superblock copy: every group without
-    /// `sparse_super`, else groups 0, 1 and powers of 3, 5 and 7
-    /// (`ext2fs_bg_has_super`).
+    /// Whether `group` carries a superblock copy (`ext2fs_bg_has_super`):
+    /// under `sparse_super2` group 0 and the groups in `s_backup_bgs` (#23);
+    /// else every group without `sparse_super`, and with it groups 0, 1 and
+    /// powers of 3, 5 and 7.
     pub fn group_has_super(&self, group: u32) -> bool {
+        if group == 0 {
+            return true;
+        }
+        if self.feature_compat.contains(CompatFeatures::SPARSE_SUPER2) {
+            return self.backup_bgs.contains(&group);
+        }
         if !self.feature_ro_compat.contains(RoCompatFeatures::SPARSE_SUPER) {
             return true;
         }

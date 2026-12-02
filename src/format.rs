@@ -1489,7 +1489,7 @@ fn build_superblock(plan: &Plan, free_blocks: u64, free_inodes: u32) -> Superblo
         usr_quota_inum: 0,
         grp_quota_inum: 0,
         overhead_clusters: 0,
-        backup_bgs: [0; 2],
+        backup_bgs: g.backup_bgs(),
         encrypt_algos: [0; 4],
         encrypt_pw_salt: [0; 16],
         // mke2fs leaves s_lpf_ino at zero; e2fsck finds lost+found by name.
@@ -1633,7 +1633,8 @@ async fn write_journal<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan, start: u64
 
 /// Groups carrying a superblock backup, excluding group 0.
 ///
-/// `ext2fs_list_backups()` — group 1, then every power of 3, 5 and 7.
+/// `ext2fs_list_backups()` — group 1, then every power of 3, 5 and 7; under
+/// `sparse_super2` the groups in `s_backup_bgs` (#23).
 fn backup_groups(geom: &Geometry) -> impl Iterator<Item = u32> + '_ {
     (1..geom.group_count).filter(move |&g| geom.has_super(g))
 }

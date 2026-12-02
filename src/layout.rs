@@ -255,7 +255,7 @@ impl Geometry {
             // metadata? If not, drop it and recompute.
             let overhead_last = 2
                 + itable_blocks
-                + if has_super_for(group_count - 1, &features) {
+                + if has_super_in(group_count - 1, group_count, &features) {
                     1 + desc_blocks + reserved_gdt as u32
                 } else {
                     0
@@ -419,7 +419,17 @@ impl Geometry {
 
     /// Whether group `g` carries a superblock backup and descriptor table.
     pub fn has_super(&self, group: u32) -> bool {
-        has_super_for(group, &self.features)
+        has_super_in(group, self.group_count, &self.features)
+    }
+
+    /// `s_backup_bgs`: the two groups that carry a backup under
+    /// `sparse_super2`, `[0, 0]` without it (see [`sparse_super2_backups`]).
+    pub fn backup_bgs(&self) -> [u32; 2] {
+        if self.features.compat.contains(CompatFeatures::SPARSE_SUPER2) {
+            sparse_super2_backups(self.group_count)
+        } else {
+            [0, 0]
+        }
     }
 
     /// First block of a group.
@@ -671,10 +681,38 @@ impl Geometry {
     }
 }
 
-/// Whether a group carries a superblock backup.
+/// Whether group `group` of a filesystem of `group_count` groups carries a
+/// superblock, as `ext2fs_bg_has_super()` answers it: under `sparse_super2`
+/// group 0 and the two groups of [`sparse_super2_backups`] (#23), otherwise
+/// [`has_super_for`].
+pub fn has_super_in(group: u32, group_count: u32, features: &FeatureMasks) -> bool {
+    if features.compat.contains(CompatFeatures::SPARSE_SUPER2) {
+        return group == 0 || sparse_super2_backups(group_count).contains(&group);
+    }
+    has_super_for(group, features)
+}
+
+/// `s_backup_bgs` as `mke2fs` sets it under `sparse_super2` (`ext2fs_initialize`):
+/// requested `[1, ~0]`, each clamped to the last group, a duplicate dropped to
+/// 0 and the pair sorted. Group 1 and the last group; `[0, 1]` with two
+/// groups, `[0, 0]` (no backup) with one.
+pub fn sparse_super2_backups(group_count: u32) -> [u32; 2] {
+    let last = group_count.saturating_sub(1);
+    let mut bgs = [1u32.min(last), u32::MAX.min(last)];
+    if bgs[1] == bgs[0] {
+        bgs[1] = 0;
+    }
+    if bgs[0] > bgs[1] {
+        bgs.swap(0, 1);
+    }
+    bgs
+}
+
+/// Whether a group carries a superblock backup by the `sparse_super` rule.
 ///
 /// With `sparse_super` that is groups 0 and 1 and every power of 3, 5 and 7.
-/// Without it, every group does. `ext2fs_bg_has_super()`.
+/// Without it, every group does. `ext2fs_bg_has_super()` without
+/// `sparse_super2`, which needs the group count: [`has_super_in`].
 pub fn has_super_for(group: u32, features: &FeatureMasks) -> bool {
     if !features
         .ro_compat
@@ -876,6 +914,39 @@ mod tests {
             supers,
             vec![0, 1, 3, 5, 7, 9, 25, 27, 49, 81]
         );
+    }
+
+    #[test]
+    fn sparse_super2_keeps_group_1_and_the_last_group_only() {
+        // #23: `ext2fs_initialize`'s clamp / dedupe / sort of [1, ~0].
+        assert_eq!(sparse_super2_backups(1), [0, 0]);
+        assert_eq!(sparse_super2_backups(2), [0, 1]);
+        assert_eq!(sparse_super2_backups(3), [1, 2]);
+        assert_eq!(sparse_super2_backups(100), [1, 99]);
+        let mut f = Profile::Ext4.features();
+        f.compat |= CompatFeatures::SPARSE_SUPER2;
+        let supers: Vec<u32> = (0..100).filter(|&g| has_super_in(g, 100, &f)).collect();
+        assert_eq!(supers, vec![0, 1, 99]);
+        assert!(has_super_in(0, 1, &f));
+        assert!(!has_super_in(1, 1, &f));
+
+        // The geometry, its superblock and the on-disk rule agree.
+        let params = Params::new(Profile::Ext4).no_journal().features("sparse_super2");
+        let g = Geometry::compute(1024 * MIB, &params).unwrap();
+        assert_eq!(g.group_count, 8);
+        assert_eq!(g.backup_bgs(), [1, 7]);
+        let with: Vec<u32> = (0..8).filter(|&n| g.has_super(n)).collect();
+        assert_eq!(with, vec![0, 1, 7]);
+        let sb = superblock::Superblock {
+            feature_compat: g.features.compat,
+            feature_ro_compat: g.features.ro_compat,
+            backup_bgs: g.backup_bgs(),
+            ..Default::default()
+        };
+        assert!((0..8).all(|n| sb.group_has_super(n) == g.has_super(n)));
+        // Without the flag s_backup_bgs stays zero.
+        let classic = Geometry::compute(1024 * MIB, &Params::new(Profile::Ext4).no_journal()).unwrap();
+        assert_eq!(classic.backup_bgs(), [0, 0]);
     }
 
     #[test]
