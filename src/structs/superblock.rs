@@ -583,6 +583,18 @@ impl Superblock {
                 self.log_cluster_size
             ));
         }
+        if self.log_block_size > self.log_cluster_size {
+            return bad(format!(
+                "cluster size shift {} is below the block size shift {}",
+                self.log_cluster_size, self.log_block_size
+            ));
+        }
+        if self.log_groups_per_flex > 31 {
+            return bad(format!(
+                "flex group shift {} is past 31",
+                self.log_groups_per_flex
+            ));
+        }
         let block_size = self.block_size();
         // A bare superblock — magic and block size, claiming no blocks at all
         // — describes no group, inode table or descriptor, so nothing below
@@ -598,8 +610,33 @@ impl Superblock {
                 self.first_data_block, self.blocks_count
             ));
         }
+        // Clusters are blocks without bigalloc, and with it a group holds
+        // exactly its clusters' blocks (`ext2fs_open2`).
+        let bigalloc = self.feature_ro_compat.contains(RoCompatFeatures::BIGALLOC);
+        if !bigalloc && self.log_cluster_size != self.log_block_size {
+            return bad(format!(
+                "cluster size shift {} differs from the block size shift {} without bigalloc",
+                self.log_cluster_size, self.log_block_size
+            ));
+        }
+        if (self.clusters_per_group as u64) << self.cluster_bits() != self.blocks_per_group as u64 {
+            return bad(format!(
+                "{} clusters per group of {} blocks is not {} blocks per group",
+                self.clusters_per_group,
+                1u64 << self.cluster_bits(),
+                self.blocks_per_group
+            ));
+        }
+        if bigalloc && block_size == 1024 {
+            // `s_first_data_block` 0 with the superblock in block 1, which
+            // `ext2fs_super_and_bgd_loc2` special-cases and this crate's
+            // readers do not (the formatter refuses to make one).
+            return Err(Error::UnsupportedFeature(
+                "bigalloc with 1024-byte blocks".into(),
+            ));
+        }
         // A group's block bitmap is one block, a bit per cluster.
-        let cluster_ratio = 1u64 << self.log_cluster_size.saturating_sub(self.log_block_size);
+        let cluster_ratio = 1u64 << self.cluster_bits();
         let max_bpg = 8 * block_size as u64 * cluster_ratio;
         if self.blocks_per_group < 8 || self.blocks_per_group as u64 > max_bpg {
             return bad(format!(
@@ -659,6 +696,13 @@ impl Superblock {
     /// Cluster size in bytes (equals block size unless `bigalloc` is set).
     pub fn cluster_size(&self) -> u32 {
         1024u32 << self.log_cluster_size
+    }
+
+    /// Blocks per cluster as a power of two (`cluster_ratio_bits`): 0
+    /// without bigalloc. Saturating, for a superblock `check_geometry` has
+    /// not yet vouched for.
+    pub fn cluster_bits(&self) -> u32 {
+        self.log_cluster_size.saturating_sub(self.log_block_size)
     }
 
     /// Number of block groups.

@@ -182,8 +182,14 @@ pub struct Params {
     pub uuid: Option<[u8; 16]>,
     /// Directory hash seed. `mke2fs -E hash_seed=`. Random when absent.
     pub hash_seed: Option<[u8; 16]>,
-    /// Blocks per group. `mke2fs -g`.
+    /// Blocks per group. `mke2fs -g`. Under `bigalloc` this is clusters
+    /// per group, as `mke2fs -g` reads it there.
     pub blocks_per_group: Option<u32>,
+    /// Cluster size in bytes, under `-O bigalloc`. `mke2fs -C`. A power of
+    /// two from the block size to 512 MiB; `None` is 16 blocks, as
+    /// `mke2fs.conf`'s absent `cluster_size` makes it. Refused without
+    /// `bigalloc`, as `mke2fs` refuses it (#12).
+    pub cluster_size: Option<u32>,
     /// Groups per flex group, as a count not a log. `mke2fs -G`.
     pub flex_bg_size: Option<u32>,
     /// First meta block group. `mke2fs -E first_meta_bg=`.
@@ -246,6 +252,7 @@ impl Default for Params {
             uuid: None,
             hash_seed: None,
             blocks_per_group: None,
+            cluster_size: None,
             flex_bg_size: None,
             first_meta_bg: None,
             mmp_update_interval: None,
@@ -300,6 +307,12 @@ impl Params {
     /// image in a file for a 4 KiB drive) but never lower it.
     pub fn sector_size(mut self, size: u32) -> Self {
         self.sector_size = Some(size);
+        self
+    }
+
+    /// Set the cluster size, for a `bigalloc` filesystem (`mke2fs -C`).
+    pub fn cluster_size(mut self, size: u32) -> Self {
+        self.cluster_size = Some(size);
         self
     }
 
@@ -410,6 +423,13 @@ pub fn normalise(m: &mut FeatureMasks) -> Result<(), String> {
         && !m.incompat.contains(IncompatFeatures::EXTENTS)
     {
         return Err("the 64bit feature requires extents".into());
+    }
+    // Clusters are allocated through extents; `mke2fs` refuses the pair
+    // ("Can't support bigalloc feature without extents feature").
+    if m.ro_compat.contains(RoCompatFeatures::BIGALLOC)
+        && !m.incompat.contains(IncompatFeatures::EXTENTS)
+    {
+        return Err("the bigalloc feature requires extents".into());
     }
     // A resize inode records reserved GDT blocks, which meta_bg does away with.
     if m.incompat.contains(IncompatFeatures::META_BG) {
