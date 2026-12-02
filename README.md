@@ -79,7 +79,7 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   default) reports and changes nothing, and `-y` repairs. `-p` (or `-a`)
   preens, as `fsck -A` and `systemd-fsck` run it at boot: it repairs without
   asking what `e2fsck -p` does (`e2fsck`'s `PR_PREEN_OK` problems; here link
-  counts, bitmaps and free counts), and on anything else it repairs nothing,
+  counts, bitmaps, free counts and descriptor checksums), and on anything else it repairs nothing,
   marks the superblock as having errors, prints `DEVICE: UNEXPECTED
   INCONSISTENCY; RUN fsck MANUALLY.` and exits 4. As with `e2fsck`, a
   filesystem that is clean and not due for a check is skipped (`DEVICE: clean,
@@ -90,6 +90,13 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   reached — and, on a read-only check, for a journal that needs recovery or
   orphans still to release (`e2fsck -n` calls those clean); `fsck-ext4`
   then prints `DEVICE <reason>, check forced.` before the passes run.
+  `tests/fsck_cli.rs` runs each of these command lines beside real `e2fsck`
+  (#18). They agree on usage (16), mode conflicts (8), a clean filesystem
+  (0), a preened link count (1) and a preen halt (4, `s_state` errors). They
+  differ, on record: `-h`/`--help`/`--version` (ours 0, `e2fsck` 16); no mode
+  without a terminal (ours checks read-only, `e2fsck` exits 8); a bad
+  descriptor checksum (`e2fsck` 1.47.3 exits 0 after restamping it, and 0
+  for `-n`; ours 1, and 4 for `-n`).
   With `metadata_csum`, `-y` repairs a primary superblock checksum mismatch
   after a checksum-valid backup confirms the filesystem identity and layout;
   a missing or mismatched backup leaves the primary unchanged and exits 4.
@@ -372,12 +379,12 @@ See `CLAUDE.md` for the work plan and what is still outstanding.
 
 ## Consumers
 
-Each pins a release tag or its commit (checked against their Cargo.toml / Cargo.lock, 2026-11-14;
+Each pins a release tag or its commit (checked against their Cargo.toml / Cargo.lock, 2026-12-02;
 stormblock-registry's lock is still on 4.1.1 and so carries the #25 and #33 bugs until it takes
 fio-ext4 1.8.3):
 
 - [`fio-ext4`](https://github.com/glennswest/fio.ext4.rs) — reads and writes
-  files inside the filesystems this crate creates, in userspace. Commit e009cf4 (= `v4.1.3`, fio-ext4 v1.8.3),
+  files inside the filesystems this crate creates, in userspace. Commit e009cf4 (= `v4.1.3`, fio-ext4 v1.8.3 to v1.8.5),
   `features = ["std"]`.
 - [`stormblock`](https://github.com/glennswest/stormblock): filesystem
   templates ("mkfs once, clone forever"), formatted in place through the

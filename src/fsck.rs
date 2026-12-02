@@ -438,6 +438,22 @@ pub async fn check_opened<D: BlockDevice>(
     let mut state = ScanState::new(fs);
 
     pass0_superblock(fs, &mut report, &mut state).await?;
+    // e2fsck's PR_0_GDT_CSUM fix: the descriptor is restamped by the flush
+    // at the end of a writing check, its fields as they are (1.47.3 leaves a
+    // repaired descriptor byte-identical but for the checksum). Preen makes
+    // the same repair (#18). What it let pass 1 skip stays unseen, so pass 5
+    // still frees nothing in that group (#42).
+    let desc_csum_fixes: Vec<usize> = if options.writes() {
+        report
+            .problems
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.code == "group-desc-csum")
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Do not write through a primary whose checksum failed unless a valid
     // backup confirms its layout. Even the ordinary end-of-check superblock
     // flush would silently restamp an untrusted primary.
@@ -505,6 +521,9 @@ pub async fn check_opened<D: BlockDevice>(
     }
 
     if options.writes() {
+        for index in desc_csum_fixes {
+            report.problems[index].fixed = true;
+        }
         for (index, physical) in orphan_block_fixes {
             orphan::reinit_orphan_file_block(fs, physical).await?;
             report.problems[index].fixed = true;
@@ -754,6 +773,8 @@ async fn orphan_stage<D: BlockDevice>(
 /// table flags `PR_PREEN_OK` that this checker repairs (`PR_4_BAD_REF_COUNT`,
 /// pass 5's bitmap differences and free counts).
 const PREEN_OK: &[&str] = &[
+    // PR_0_GDT_CSUM: real `e2fsck -p` restamps it (1.47.3, #18).
+    "group-desc-csum",
     "recover-flag-without-journal",
     "link-count-wrong",
     "block-bitmap-differs",
@@ -2778,22 +2799,19 @@ mod tests {
     #[tokio::test]
     async fn preening_stops_on_what_needs_a_person() {
         let dev = formatted(Profile::Ext4, 16 * MIB).await;
-        let mut fs = Filesystem::open(&dev).await.unwrap();
+        let fs = Filesystem::open(&dev).await.unwrap();
         let mut root = fs.read_inode(ino::ROOT).await.unwrap();
         root.links_count = 99;
         fs.write_inode(ino::ROOT, &root).await.unwrap();
-        fs.group_descs_mut()[0].checksum ^= 0xffff;
-        let sb = fs.superblock().clone();
-        let desc_size = sb.desc_size() as usize;
-        let mut raw = vec![0u8; sb.gdt_blocks() as usize * sb.block_size() as usize];
-        for (g, d) in fs.group_descs().iter().enumerate() {
-            d.encode_into(&mut raw[g * desc_size..], desc_size);
-        }
-        let gdt_block = if sb.block_size() == 1024 { 2 } else { 1 };
-        fs.write_block(gdt_block, &raw).await.unwrap();
+        // What real `e2fsck -p` halts on (1.47.3): an extent past the end of
+        // the filesystem — lost+found's first extent start, i_block[5]. A
+        // descriptor checksum used to stand in here; e2fsck preens that (#18).
+        let mut lf = fs.read_inode(11 /* lost+found */).await.unwrap();
+        lf.block[20..24].copy_from_slice(&9_999_999u32.to_le_bytes());
+        fs.write_inode(11 /* lost+found */, &lf).await.unwrap();
         drop(fs);
 
-        let report = check(&dev, &FsckOptions::preen()).await.unwrap();
+        let report = check(&dev, &FsckOptions::preen().force(true)).await.unwrap();
         assert!(report.preen_halted, "{}", describe(&report));
         assert_eq!(report.exit_code(), 4);
         assert!(!report.repaired_anything(), "{}", describe(&report));

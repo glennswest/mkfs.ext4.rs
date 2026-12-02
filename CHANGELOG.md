@@ -32,6 +32,16 @@
   table; `Filesystem::desc_blocks_in_group` (fsck's claims) agrees. Additive:
   `Geometry::old_desc_blocks`. `meta_bg_e2fsprogs` adds a 64 GiB
   first_meta_bg 3 case for `e2fsck -fn` (#37).
+- **fix(fsck):** a bad group descriptor checksum is repaired by `-y` and
+  `-p` (restamped by the final flush, its fields unchanged, as `e2fsck`
+  1.47.3 leaves it) and marked fixed; `-p` used to halt on it and `-y` to
+  exit 4 after restamping it. `tests/fsck_cli.rs` compares the command line
+  with real `e2fsck` side by side and pins the differences left (#18).
+- **test(vm):** an xattr block the kernel shares between four inodes, then
+  two, checks clean in `e2fsck` and `fsck-ext4`; `mke2fs -d` 1.47.3 does not
+  share blocks (#35).
+- **feat(examples):** `formatscale` takes `--features` and reports the bytes
+  written (#30).
 
 ### 2026-12-01
 - **docs:** Remove unverified e2fsprogs 1.47.4 behavior claims from the
