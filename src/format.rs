@@ -126,6 +126,8 @@ struct Plan {
     resgid: u16,
     /// `Params::concurrency`: how many groups are in flight at once.
     concurrency: Option<usize>,
+    /// `s_overhead_clusters`.
+    overhead_clusters: u32,
 }
 
 impl Plan {
@@ -158,13 +160,31 @@ struct Allocator<F: Fn(u64) -> bool> {
     blocks_count: u64,
     first_data_block: u64,
     block_size: u32,
+    /// Blocks per cluster, as a power of two: 0 without bigalloc (#12).
+    cluster_bits: u32,
     runs: Vec<Run>,
     metadata: F,
 }
 
 impl<F: Fn(u64) -> bool> Allocator<F> {
+    /// Whether the cluster holding `block` is in use: some block of it holds
+    /// metadata or has been allocated. Under bigalloc a cluster is the unit
+    /// of allocation, so a file never shares one with anything else; without
+    /// it a cluster is the block.
     fn taken(&self, block: u64) -> bool {
-        (self.metadata)(block) || self.runs.iter().any(|r| r.contains(block))
+        let first = self.cluster_start(block);
+        let end = (first + (1 << self.cluster_bits)).min(self.blocks_count);
+        self.runs.iter().any(|r| r.start < end && first < r.start + r.len)
+            || (first..end).any(|b| (self.metadata)(b))
+    }
+
+    fn cluster_start(&self, block: u64) -> u64 {
+        block & !((1u64 << self.cluster_bits) - 1)
+    }
+
+    /// The first block of the cluster after the one holding `block`.
+    fn next_cluster(&self, block: u64) -> u64 {
+        self.cluster_start(block) + (1 << self.cluster_bits)
     }
 
     /// Allocate `count` free blocks at or after `goal`, in as few runs as the
@@ -180,19 +200,22 @@ impl<F: Fn(u64) -> bool> Allocator<F> {
         let mut runs: Vec<Run> = Vec::new();
         let mut found = 0u64;
 
+        let ratio = 1u64 << self.cluster_bits;
         for start in [goal, self.first_data_block] {
-            let mut block = start;
+            // A goal names a cluster, as `ext2fs_new_block3` masks it.
+            let mut block = self.cluster_start(start);
             while found < count && block < self.blocks_count {
                 if self.taken(block) {
-                    block += 1;
+                    block = self.next_cluster(block);
                     continue;
                 }
-                // Extend this run as far as the free space goes.
+                // Extend this run a cluster at a time as far as the free
+                // space goes; the last cluster may be only partly used.
                 let run_start = block;
                 let mut len = 0u64;
                 while block < self.blocks_count && !self.taken(block) && found + len < count {
-                    len += 1;
-                    block += 1;
+                    len += ratio.min(count - found - len).min(self.blocks_count - block);
+                    block = self.next_cluster(block);
                 }
                 runs.push(Run {
                     start: run_start,
@@ -217,17 +240,54 @@ impl<F: Fn(u64) -> bool> Allocator<F> {
         })
     }
 
+    /// `ext2fs_new_range(fs, 0, goal, max, ...)`: the first free block at
+    /// or after `goal` (from the start of the filesystem when there is none
+    /// past it), and as many free blocks after it as there are, up to `max`.
+    /// Under bigalloc, whole free clusters from a cluster boundary.
+    fn alloc_range(&mut self, goal: u64, max: u64) -> Result<Run> {
+        let ratio = 1u64 << self.cluster_bits;
+        for start in [goal, self.first_data_block] {
+            let mut block = self.cluster_start(start);
+            while block < self.blocks_count {
+                if self.taken(block) {
+                    block = self.next_cluster(block);
+                    continue;
+                }
+                let run_start = block;
+                let mut len = 0u64;
+                while block < self.blocks_count && !self.taken(block) && len < max {
+                    len += ratio.min(max - len).min(self.blocks_count - block);
+                    block = self.next_cluster(block);
+                }
+                let run = Run {
+                    start: run_start,
+                    len,
+                };
+                self.runs.push(run);
+                return Ok(run);
+            }
+        }
+        Err(Error::DeviceTooSmall {
+            available: self.blocks_count,
+            needed: max,
+            block_size: self.block_size,
+        })
+    }
+
     /// Allocate `len` contiguous free blocks at or after `goal`, falling back
     /// to the start of the filesystem if the tail cannot hold them.
     fn alloc(&mut self, goal: u64, len: u64) -> Result<u64> {
         for start in [goal, self.first_data_block] {
-            let mut block = start;
+            let mut block = self.cluster_start(start);
             'scan: while block + len <= self.blocks_count {
-                for offset in 0..len {
-                    if self.taken(block + offset) {
-                        block += offset + 1;
+                // Each cluster the run touches must be free.
+                let mut at = block;
+                while at < block + len {
+                    if self.taken(at) {
+                        block = self.next_cluster(at);
                         continue 'scan;
                     }
+                    at = self.next_cluster(at);
                 }
                 self.runs.push(Run { start: block, len });
                 return Ok(block);
@@ -452,10 +512,14 @@ fn midpoint_journal_block<F: Fn(u64) -> bool>(geom: &Geometry, alloc: &Allocator
     // Free blocks in a group, counted the way things stand right now: after
     // the root directory, lost+found and the resize inode have been placed,
     // and before the journal is.
+    // Counted in clusters, as `ext2fs_bg_free_blocks_count` holds them.
     let free_in = |group: u32| -> u64 {
         let first = geom.group_first_block(group);
         let last = geom.group_last_block(group);
-        (first..=last).filter(|&b| !alloc.taken(b)).count() as u64
+        (first..=last)
+            .step_by(geom.cluster_ratio() as usize)
+            .filter(|&b| !alloc.taken(b))
+            .count() as u64
     };
 
     let midpoint = (geom.blocks_count - geom.first_data_block as u64) / 2;
@@ -716,6 +780,7 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         blocks_count: geom.blocks_count,
         first_data_block: geom.first_data_block as u64,
         block_size: geom.block_size,
+        cluster_bits: geom.cluster_bits(),
         runs: Vec::new(),
         metadata: metadata_probe,
     };
@@ -767,6 +832,10 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
     let mut journal_indirect = IndirectMap::default();
     let mut journal_runs: Vec<Run> = Vec::new();
     let mut journal_extents: Vec<Extent> = Vec::new();
+    // Four extents fit inside an inode. More than that needs a leaf block, and
+    // the inode becomes a one-level tree pointing at it.
+    let inline_max = extent::ExtentHeader::max_entries(extent::INLINE_LEN, false) as usize;
+    let mut journal_extent_leaf = None;
     let journal_start = if journal_blocks > 0 {
         // An extent-mapped journal is one contiguous run placed near the middle
         // of the filesystem. A block-mapped one is allocated block by block
@@ -774,22 +843,34 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         // which is what mke2fs produces and what keeps each indirect block
         // beside the data it describes.
         let ordered: Vec<u64> = if extents {
-            let goal = midpoint_journal_block(&geom, &alloc);
-            journal_runs = alloc.alloc_runs(goal, journal_blocks as u64)?;
-
+            // `ext2fs_fallocate`, as `mke2fs` creates the journal: one extent
+            // at a time, each the free run at the first free block from where
+            // the last ended, up to `EXT_INIT_MAX_LEN` (32768 blocks, a whole
+            // number of clusters). Inserting the fifth splits the inode's
+            // root, and the leaf is allocated then, aimed one cluster before
+            // the first extent (`extent_node_split`): 200 GiB puts a 1 GiB
+            // journal in eight 32768-block extents from 26247168 and the leaf
+            // at 26247167.
+            let ratio = geom.cluster_ratio();
+            let max_len = extent::INIT_MAX_LEN as u64 & !(ratio - 1);
+            let mut pblk = midpoint_journal_block(&geom, &alloc);
+            let mut remaining = journal_blocks as u64;
             let mut logical = 0u32;
-            for run in &journal_runs {
-                let mut done = 0u64;
-                while done < run.len {
-                    let chunk = (run.len - done).min(extent::INIT_MAX_LEN as u64 - 1);
-                    journal_extents.push(Extent {
-                        block: logical,
-                        len: chunk as u16,
-                        start: run.start + done,
-                    });
-                    logical += chunk as u32;
-                    done += chunk;
+            while remaining > 0 {
+                let run = alloc.alloc_range(pblk, remaining.min(max_len))?;
+                journal_runs.push(run);
+                journal_extents.push(Extent {
+                    block: logical,
+                    len: run.len as u16,
+                    start: run.start,
+                });
+                if journal_extents.len() == inline_max + 1 {
+                    let goal = journal_extents[0].start.saturating_sub(ratio) & !(ratio - 1);
+                    journal_extent_leaf = Some(alloc.alloc(goal, 1)?);
                 }
+                logical += run.len as u32;
+                remaining -= run.len;
+                pblk = run.start + run.len;
             }
             journal_runs
                 .iter()
@@ -862,15 +943,6 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
             (None, 0)
         };
 
-    // Four extents fit inside an inode. More than that needs a leaf block, and
-    // the inode becomes a one-level tree pointing at it.
-    let inline_max = extent::ExtentHeader::max_entries(extent::INLINE_LEN, false) as usize;
-    let journal_extent_leaf = if extents && journal_extents.len() > inline_max {
-        Some(alloc.alloc(geom.first_data_block as u64, 1)?)
-    } else {
-        None
-    };
-
     let orphan_extent_leaf = if extents && orphan_extents.len() > inline_max {
         Some(alloc.alloc(geom.first_data_block as u64, 1)?)
     } else {
@@ -905,6 +977,18 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         }
     }
 
+    // `s_overhead_clusters` as mke2fs 1.47 records it: the clusters in use
+    // once the tables are allocated (`ext2fs_count_used_clusters`, before the
+    // root directory), plus the journal's and fast-commit area's clusters,
+    // plus `EXT2FS_NUM_B2C(s_first_data_block)` — block 0 of a 1 KiB
+    // filesystem. 1332 at 4 MiB with fast_commit, 9499 for the 64 MiB golden
+    // (#62), 579 for 1 GiB with 64 KiB clusters (#12). Stored in 32 bits as
+    // `mke2fs` assigns it: truncated.
+    let overhead_clusters = (geom.overhead_clusters()?
+        + (journal_blocks as u64).div_ceil(geom.cluster_ratio())
+        + (geom.first_data_block as u64).div_ceil(geom.cluster_ratio()))
+        as u32;
+
     Ok(Plan {
         geom,
         uuid,
@@ -938,6 +1022,7 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         resuid: params.resuid,
         resgid: params.resgid,
         concurrency: params.concurrency,
+        overhead_clusters,
     })
 }
 
@@ -961,15 +1046,22 @@ fn build_group(plan: &Plan, group: u32) -> Result<GroupState> {
     // Built by marking ranges rather than asking a predicate per block. The
     // difference is not cosmetic: a 1 TiB filesystem has 268 million blocks,
     // and one placement query each would dominate the whole format.
+    //
+    // Under bigalloc (#12) a bit is a cluster, set when any block of it is
+    // in use: `mke2fs` places the tables on a block bitmap and then
+    // converts it (`ext2fs_convert_subcluster_bitmap`).
     let mut block_bitmap = vec![0u8; block_size];
     let group_blocks = g.blocks_per_group as u64;
+    let bits = g.cluster_bits();
 
     let mark = |from: u64, to_exclusive: u64, bitmap: &mut Vec<u8>| {
         // Clamp to this group's own window before setting anything.
         let lo = from.max(layout.first_block);
         let hi = to_exclusive.min(layout.first_block + group_blocks);
-        for block in lo..hi {
-            let i = block - layout.first_block;
+        if lo >= hi {
+            return;
+        }
+        for i in (lo - layout.first_block) >> bits..=(hi - 1 - layout.first_block) >> bits {
             bitmap[(i / 8) as usize] |= 1 << (i % 8);
         }
     };
@@ -1003,13 +1095,15 @@ fn build_group(plan: &Plan, group: u32) -> Result<GroupState> {
 
     let used_blocks: u32 = block_bitmap
         .iter()
-        .take((group_blocks as usize).div_ceil(8))
+        .take((g.clusters_per_group as usize).div_ceil(8))
         .map(|b| b.count_ones())
         .sum::<u32>();
-    let free_blocks = g.blocks_per_group - used_blocks;
+    // Free clusters: blocks without bigalloc.
+    let free_blocks = g.clusters_per_group - used_blocks;
 
-    // Bits past blocks_per_group in the final bitmap block belong to no block.
-    for bit in g.blocks_per_group as usize..block_size * 8 {
+    // Bits past clusters_per_group in the final bitmap block belong to no
+    // cluster.
+    for bit in g.clusters_per_group as usize..block_size * 8 {
         block_bitmap[bit / 8] |= 1 << (bit % 8);
     }
 
@@ -1093,7 +1187,7 @@ fn build_group(plan: &Plan, group: u32) -> Result<GroupState> {
     if plan.csum_scheme == GroupDescCsum::Crc32c {
         // The bitmap checksums cover only the meaningful part of each bitmap,
         // not the whole block.
-        let bb_len = (g.blocks_per_group as usize).div_ceil(8);
+        let bb_len = (g.clusters_per_group as usize).div_ceil(8);
         let ib_len = (g.inodes_per_group as usize).div_ceil(8);
         desc.block_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &block_bitmap[..bb_len]);
         desc.inode_bitmap_csum = csum::bitmap_csum(plan.csum_seed, &inode_bitmap[..ib_len]);
@@ -1192,7 +1286,8 @@ async fn write_filesystem_chunked<D: BlockDevice + ?Sized>(
             }
             let Some(result) = pending.next().await else { break };
             let (group, desc) = result?;
-            free_blocks_count += desc.free_blocks_count as u64;
+            // Descriptors count clusters; the superblock counts blocks.
+            free_blocks_count += (desc.free_blocks_count as u64) << g.cluster_bits();
             free_inodes_count += desc.free_inodes_count;
             let at = (group - first_group) as usize * desc_size;
             desc.encode_with_csum(
@@ -1425,9 +1520,9 @@ fn build_superblock(plan: &Plan, free_blocks: u64, free_inodes: u32) -> Superblo
         free_inodes_count: free_inodes,
         first_data_block: g.first_data_block,
         log_block_size: g.log_block_size,
-        log_cluster_size: g.log_block_size,
+        log_cluster_size: g.log_cluster_size,
         blocks_per_group: g.blocks_per_group,
-        clusters_per_group: g.blocks_per_group,
+        clusters_per_group: g.clusters_per_group,
         inodes_per_group: g.inodes_per_group,
         mtime: 0,
         wtime: plan.mkfs_time,
@@ -1518,18 +1613,7 @@ fn build_superblock(plan: &Plan, free_blocks: u64, free_inodes: u32) -> Superblo
         mount_opts: [0; 64],
         usr_quota_inum: 0,
         grp_quota_inum: 0,
-        // mke2fs 1.47 records the clusters its metadata and journal hold
-        // (`ext2fs_count_used_clusters` before the root directory, then the
-        // journal and fast-commit blocks): block 0 of a 1 KiB filesystem,
-        // every superblock / descriptor / reserved descriptor block, the
-        // bitmaps, the inode tables and the journal. 1332 at 4 MiB with
-        // fast_commit, 9499 for the 64 MiB golden (#62). Past 32 bits it is
-        // left 0, which the kernel computes for itself (mke2fs's behaviour
-        // there is not verified).
-        overhead_clusters: u32::try_from(
-            g.first_data_block as u64 + g.overhead_blocks() + plan.journal_blocks as u64,
-        )
-        .unwrap_or(0),
+        overhead_clusters: plan.overhead_clusters,
         backup_bgs: g.backup_bgs(),
         encrypt_algos: [0; 4],
         encrypt_pw_salt: [0; 16],
@@ -1806,6 +1890,13 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     };
 
     let sectors_per_block = block_size / 512;
+    // `i_blocks` counts whole clusters under bigalloc, as
+    // `ext2fs_iblk_add_blocks` adds a cluster's sectors for each allocation
+    // (#12): `mke2fs -O bigalloc` gives a one-block root directory 128
+    // sectors with 64 KiB clusters. Without bigalloc a cluster is a block.
+    let ratio = g.cluster_ratio();
+    let sectors_per_cluster = sectors_per_block * ratio;
+    let clusters = |runs: &[Run]| -> u64 { runs.iter().map(|r| r.len.div_ceil(ratio)).sum() };
 
     // The inodes are gathered into the inode-table blocks they occupy and
     // each block goes out whole. The table was zeroed (or the medium reads as
@@ -1833,7 +1924,7 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     root.mode = mode::IFDIR | 0o755;
     root.links_count = 3; // ".", "..", and lost+found's ".."
     root.size = block_size;
-    root.blocks = sectors_per_block;
+    root.blocks = sectors_per_cluster;
     root.atime = plan.mkfs_time as u32;
     root.ctime = plan.mkfs_time as u32;
     root.mtime = plan.mkfs_time as u32;
@@ -1860,7 +1951,7 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     resize.mode = mode::IFREG | 0o600;
     resize.links_count = 1;
     if let Some(dind) = plan.resize_dind {
-        resize.blocks = resize_inode_blocks(g) * sectors_per_block;
+        resize.blocks = resize_inode_blocks(g) * sectors_per_cluster;
         // The size is what a file reaching through one double indirect block
         // could address, not what it actually uses.
         let apb = (g.block_size / 4) as u64;
@@ -1882,12 +1973,12 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
         journal_inode.size = plan.journal_blocks as u64 * block_size;
         // Extent leaves and indirect blocks are the inode's own blocks too, so
         // they count against i_blocks alongside the journal's data blocks.
-        let map_overhead = if extents {
-            plan.journal_extent_leaf.is_some() as u64
+        journal_inode.blocks = if extents {
+            (clusters(&plan.journal_runs) + plan.journal_extent_leaf.is_some() as u64)
+                * sectors_per_cluster
         } else {
-            plan.journal_indirect.overhead()
+            (plan.journal_blocks as u64 + plan.journal_indirect.overhead()) * sectors_per_block
         };
-        journal_inode.blocks = (plan.journal_blocks as u64 + map_overhead) * sectors_per_block;
         journal_inode.atime = plan.mkfs_time as u32;
         journal_inode.ctime = plan.mkfs_time as u32;
         journal_inode.mtime = plan.mkfs_time as u32;
@@ -1903,7 +1994,7 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     lpf.mode = mode::IFDIR | 0o700;
     lpf.links_count = 2; // "." and root's entry
     lpf.size = plan.lost_found_blocks as u64 * block_size;
-    lpf.blocks = plan.lost_found_blocks as u64 * sectors_per_block;
+    lpf.blocks = (plan.lost_found_blocks as u64).div_ceil(ratio) * sectors_per_cluster;
     lpf.atime = plan.mkfs_time as u32;
     lpf.ctime = plan.mkfs_time as u32;
     lpf.mtime = plan.mkfs_time as u32;
@@ -1920,16 +2011,16 @@ async fn write_reserved_inodes<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan) ->
     // directory, found through s_orphan_file_inum alone.
     if let Some(orphan_ino) = plan.orphan_inode {
         let blocks: u64 = plan.orphan_runs.iter().map(|r| r.len).sum();
-        let map_overhead = if extents {
-            plan.orphan_extent_leaf.is_some() as u64
-        } else {
-            plan.orphan_indirect.overhead()
-        };
         let mut orphan = Inode::new(inode_size, extra_isize);
         orphan.mode = mode::IFREG | 0o600;
         orphan.links_count = 1;
         orphan.size = blocks * block_size;
-        orphan.blocks = (blocks + map_overhead) * sectors_per_block;
+        orphan.blocks = if extents {
+            (clusters(&plan.orphan_runs) + plan.orphan_extent_leaf.is_some() as u64)
+                * sectors_per_cluster
+        } else {
+            (blocks + plan.orphan_indirect.overhead()) * sectors_per_block
+        };
         orphan.atime = plan.mkfs_time as u32;
         orphan.ctime = plan.mkfs_time as u32;
         orphan.mtime = plan.mkfs_time as u32;
@@ -1975,7 +2066,7 @@ fn set_run(inode: &mut Inode, start: u64, len: u32, extents: bool) -> Result<()>
         let mut list = Vec::new();
         let mut done = 0u32;
         while done < len {
-            let chunk = (len - done).min(extent::INIT_MAX_LEN - 1);
+            let chunk = (len - done).min(extent::INIT_MAX_LEN);
             list.push(Extent {
                 block: done,
                 len: chunk as u16,
