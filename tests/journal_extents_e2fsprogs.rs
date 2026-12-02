@@ -6,8 +6,8 @@
 //! are at most 8192 blocks and never showed it. Here 64 GiB (a 512 MiB
 //! journal, four extents), 200 GiB (1 GiB, eight and a leaf) and 200 GiB with
 //! fast_commit (nine) are formatted by both, and the reserved inodes' block
-//! maps and counts as `debugfs` prints them must agree; `e2fsck -fn` must
-//! find ours clean.
+//! maps and counts as `debugfs` prints them, and the journal's `i_block`
+//! byte for byte, must agree; `e2fsck -fn` must find ours clean.
 //!
 //! Formatted lazily on sparse files, so the inode tables are not written.
 //! Needs `mke2fs`, `debugfs` and `e2fsck` on the host; without them the
@@ -37,7 +37,13 @@ fn debugfs(img: &Path, request: &str) -> String {
 /// The journal's extent tree, and each reserved inode's block count and
 /// block map.
 fn maps(img: &Path) -> Vec<String> {
-    let mut out: Vec<String> = debugfs(img, "ex <8>").lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    let mut out: Vec<String> = debugfs(img, "ex <8>")
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    // i_block byte for byte: a split root keeps its old extents past the
+    // index entry.
+    out.extend(debugfs(img, "inode_dump -b <8>").lines().map(|l| format!("i_block {l}")));
     for ino in [2, 7, 8, 11, 12] {
         let stat = debugfs(img, &format!("stat <{ino}>"));
         let mut map = false;

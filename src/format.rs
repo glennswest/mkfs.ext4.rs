@@ -639,6 +639,14 @@ fn journal_inode_i_block(
                 leaf: leaf_block,
             };
             idx.encode_into(&mut out[extent::HEADER_LEN..extent::HEADER_LEN + extent::ENTRY_LEN]);
+            // `extent_node_split` moves the root's four extents to the leaf
+            // and overwrites only the first slot with the index: the other
+            // three keep the second to fourth extents, as `mke2fs` leaves
+            // them (`debugfs inode_dump -b <8>` at 200 GiB).
+            for (slot, e) in extents.iter().enumerate().take(4).skip(1) {
+                let at = extent::HEADER_LEN + slot * extent::ENTRY_LEN;
+                e.encode_into(&mut out[at..at + extent::ENTRY_LEN]);
+            }
             let _ = block_size;
             Ok(out)
         }
