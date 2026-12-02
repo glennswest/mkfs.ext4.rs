@@ -617,6 +617,24 @@ pub fn default_orphan_file_blocks(
     }
 }
 
+/// `ext2fs_inode_size_set` turns on `large_file` for an inode of 2 GiB or
+/// more (`ext2fs_needs_large_file_feature`): with `-O ^large_file` the
+/// resize inode at 4 KiB blocks (just over 4 GiB) and a journal of 2 GiB
+/// or more bring it back, as mke2fs writes them.
+fn needs_large_file(g: &Geometry, plan: &Plan) -> RoCompatFeatures {
+    let block_size = g.block_size as u64;
+    let apb = block_size / 4;
+    let resize = plan.resize_dind.map_or(0, |_| {
+        (apb * apb + apb + crate::structs::inode::NDIR_BLOCKS as u64) * block_size
+    });
+    let journal = plan.journal_start.map_or(0, |_| plan.journal_blocks as u64 * block_size);
+    if resize.max(journal) >= 0x8000_0000 {
+        RoCompatFeatures::LARGE_FILE
+    } else {
+        RoCompatFeatures::empty()
+    }
+}
+
 /// `EXT4_MAX_ORPHAN_FILE_SIZE` (1.47.4).
 const MAX_ORPHAN_FILE_BYTES: u64 = 8 << 20;
 
@@ -1642,7 +1660,7 @@ fn build_superblock(plan: &Plan, free_blocks: u64, free_inodes: u32) -> Superblo
         block_group_nr: 0,
         feature_compat: g.features.compat,
         feature_incompat: g.features.incompat,
-        feature_ro_compat: g.features.ro_compat,
+        feature_ro_compat: g.features.ro_compat | needs_large_file(g, plan),
         uuid: plan.uuid,
         volume_name,
         last_mounted: [0; 64],
