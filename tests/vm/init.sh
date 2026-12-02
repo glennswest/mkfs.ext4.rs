@@ -198,6 +198,34 @@ orphan_block_repair() {
 
 orphan_block_repair
 
+# #35: one xattr block shared by several inodes (h_refcount > 1), made by the
+# kernel's mbcache, as the fedora golden carries them (stormblock#293).
+# mke2fs -d 1.47.3 gives every file its own block, so the kernel makes these.
+xattr_block_sharing() {
+    local img=/work/xattr-share.img v f free1 free2
+    command -v setfattr >/dev/null 2>&1 || { say "xattr sharing: busybox has no setfattr, skipped"; return; }
+    truncate -s 32M "$img" || fail "xattr sharing: truncate"
+    mkfs-ext4 -q -b 1024 "$img" >/work/err 2>&1 || fail "xattr sharing: mkfs: $(cat /work/err)"
+    mount -t ext4 -o loop "$img" /mnt || fail "xattr sharing: mount"
+    v=$(printf '%0300d' 0 | tr 0 v)
+    for f in a b c d; do echo "$f" > /mnt/$f || fail "xattr sharing: create $f"; done
+    setfattr -n user.big -v "$v" /mnt/a || fail "xattr sharing: setfattr a"
+    sync; free1=$(stat -f -c %f /mnt)
+    for f in b c d; do setfattr -n user.big -v "$v" /mnt/$f || fail "xattr sharing: setfattr $f"; done
+    sync; free2=$(stat -f -c %f /mnt)
+    [ "$free1" = "$free2" ] || fail "xattr sharing: the kernel did not share the block ($free1 -> $free2 free)"
+    umount /mnt || fail "xattr sharing: unmount"
+    check "$img" "xattr sharing: one block on four inodes"
+    mount -t ext4 -o loop "$img" /mnt || fail "xattr sharing: remount"
+    rm /mnt/a /mnt/b || fail "xattr sharing: unlink"
+    umount /mnt || fail "xattr sharing: second unmount"
+    check "$img" "xattr sharing: refcount down to two"
+    rm -f "$img"
+    say "xattr sharing: one kernel-shared xattr block on four inodes, then two; e2fsck and fsck-ext4 clean"
+}
+
+xattr_block_sharing
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \
