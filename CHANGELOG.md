@@ -37,6 +37,14 @@
   1.47.3 leaves it) and marked fixed; `-p` used to halt on it and `-y` to
   exit 4 after restamping it. `tests/fsck_cli.rs` compares the command line
   with real `e2fsck` side by side and pins the differences left (#18).
+- **fix(format):** `-O fast_commit` lays out the journal as `mke2fs` does:
+  a fast-commit area of the default journal's size over 64 after the log,
+  inside the journal inode, `s_maxlen` covering both and `s_num_fc_blks`
+  set, no journal feature (it used to set the flag with no area).
+  `tests/fast_commit_e2fsprogs.rs` compares 4 MiB–1 GiB and `-J size=8`
+  with `mke2fs -O fast_commit`. Additive: `journal::default_fc_blocks`,
+  `JournalSuperblock::encode_with_fc_blocks`. Replaying a fast-commit log
+  in fsck is still not done (#21).
 - **test(vm):** an xattr block the kernel shares between four inodes, then
   two, checks clean in `e2fsck` and `fsck-ext4`; `mke2fs -d` 1.47.3 does not
   share blocks (#35).

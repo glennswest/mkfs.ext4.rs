@@ -65,7 +65,8 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   count, `-i` bytes per inode, `-m` reserved percent (default 5), `-L` label,
   `-U` UUID, `-O` features in `mke2fs -O` syntax (`^feature` clears a
   feature; `sparse_super2` keeps backups in group 1 and the last group
-  only, `s_backup_bgs` as `mke2fs` sets it), `-g` blocks per group, `-G` flex_bg size, `-J` journal blocks (0
+  only, `s_backup_bgs` as `mke2fs` sets it; `fast_commit` adds `mke2fs`'s
+  fast-commit area, a 64th of the default journal, after the log), `-g` blocks per group, `-G` flex_bg size, `-J` journal blocks (0
   means no journal), `--no-journal`, `--lazy-itable-init` (only the part of
   each inode table in use is written, as `mke2fs -E lazy_itable_init=1`;
   without `metadata_csum` or `uninit_bg` that is the whole table), `--zeroed-medium`

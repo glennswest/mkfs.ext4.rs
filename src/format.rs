@@ -89,7 +89,10 @@ struct Plan {
     lost_found_blocks: u32,
     resize_dind: Option<u64>,
     journal_start: Option<u64>,
+    /// Journal blocks, the fast-commit area included.
     journal_blocks: u32,
+    /// Of those, the fast-commit area at the end (`s_num_fc_blks`).
+    journal_fc_blocks: u32,
     /// The journal's blocks, which need not be one contiguous run.
     journal_runs: Vec<Run>,
     /// Extents mapping the journal on a filesystem with extents.
@@ -739,6 +742,17 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         JournalSize::Blocks(n) => n,
         JournalSize::Default => journal::default_journal_blocks(geom.blocks_count).unwrap_or(0),
     };
+    // `-O fast_commit`: the fast-commit area follows the log inside the
+    // journal inode, and the journal superblock's `s_maxlen` covers both, as
+    // `mke2fs` lays it out (#21).
+    let journal_fc_blocks = if journal_blocks > 0
+        && geom.features.compat.contains(CompatFeatures::FAST_COMMIT)
+    {
+        journal::default_fc_blocks(geom.blocks_count).unwrap_or(0)
+    } else {
+        0
+    };
+    let journal_blocks = journal_blocks + journal_fc_blocks;
     let extents = geom.features.incompat.contains(IncompatFeatures::EXTENTS);
     let mut journal_indirect = IndirectMap::default();
     let mut journal_runs: Vec<Run> = Vec::new();
@@ -894,6 +908,7 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
         resize_dind,
         journal_start,
         journal_blocks,
+        journal_fc_blocks,
         journal_runs,
         journal_extents,
         journal_extent_leaf,
@@ -1586,7 +1601,7 @@ async fn write_journal<D: BlockDevice + ?Sized>(dev: &D, plan: &Plan, start: u64
     let g = &plan.geom;
     let block_size = g.block_size as u64;
     let jsb = JournalSuperblock::new(g.block_size, plan.journal_blocks, plan.uuid);
-    let buf = jsb.encode(g.block_size as usize);
+    let buf = jsb.encode_with_fc_blocks(g.block_size as usize, plan.journal_fc_blocks);
     dev.write_at(start * block_size, &buf).await?;
 
     // The rest of the journal must be zero: a stale block with a plausible

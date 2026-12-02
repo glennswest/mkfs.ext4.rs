@@ -67,6 +67,19 @@ pub mod off {
     pub const S_USERS: usize = 0x100;
 }
 
+/// `EXT2_JOURNAL_TO_FC_BLKS_RATIO`: the fast-commit area is a 64th of the
+/// default journal.
+pub const JOURNAL_TO_FC_BLKS_RATIO: u32 = 64;
+
+/// Fast-commit blocks `mke2fs -O fast_commit` adds after the journal
+/// (`ext2fs_get_journal_params`): the *default* journal's size over 64, even
+/// when `-J size=` asks for another journal size (#21; 64 MiB with `-J
+/// size=8`: 8192 + 64). None where the filesystem is too small for a default
+/// journal.
+pub fn default_fc_blocks(num_blocks: u64) -> Option<u32> {
+    default_journal_blocks(num_blocks).map(|j| j / JOURNAL_TO_FC_BLKS_RATIO)
+}
+
 /// `ext2fs_default_journal_size()` — journal blocks for a filesystem of
 /// `num_blocks` blocks, or `None` when it is too small to carry one.
 pub fn default_journal_blocks(num_blocks: u64) -> Option<u32> {
@@ -138,6 +151,14 @@ impl JournalSuperblock {
     /// The buffer is the journal's first block; anything past the 1024-byte
     /// superblock is left zero.
     pub fn encode(&self, block_size: usize) -> Vec<u8> {
+        self.encode_with_fc_blocks(block_size, 0)
+    }
+
+    /// [`Self::encode`] with `s_num_fc_blks` set: the fast-commit area at
+    /// the end of the journal, which `maxlen` includes. `mke2fs -O
+    /// fast_commit` writes it (`ext2fs_create_journal_superblock2`) and sets
+    /// no journal feature; the kernel sets `FAST_COMMIT` when it uses it (#21).
+    pub fn encode_with_fc_blocks(&self, block_size: usize, num_fc_blks: u32) -> Vec<u8> {
         let mut buf = vec![0u8; block_size];
 
         put_u32_be(&mut buf, off::H_MAGIC, JBD2_MAGIC);
@@ -158,7 +179,7 @@ impl JournalSuperblock {
         put_u32_be(&mut buf, off::S_MAX_TRANSACTION, 0);
         put_u32_be(&mut buf, off::S_MAX_TRANS_DATA, 0);
         put_u8(&mut buf, off::S_CHECKSUM_TYPE, self.checksum_type);
-        put_u32_be(&mut buf, off::S_NUM_FC_BLKS, 0);
+        put_u32_be(&mut buf, off::S_NUM_FC_BLKS, num_fc_blks);
         put_u32_be(&mut buf, off::S_HEAD, 0);
 
         if self.feature_incompat & jbd2_incompat::CSUM_V3 != 0 {
