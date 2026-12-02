@@ -28,10 +28,17 @@
 //! Then the journal is marked empty (`s_start = 0`) and restarted past the
 //! last transaction, as `e2fsck_journal_release` leaves it.
 //!
+//! With `fast_commit`, the area after the log is scanned at the end of the
+//! scan pass and replayed at the end of the replay pass, by
+//! [`crate::fast_commit`], as `fc_do_one_pass` runs it; a fast commit that
+//! fails its scan fails the whole recovery, as there. The log wraps before
+//! that area, at the kernel's `j_last`. `e2fsck` 1.47.3 wraps it at the end
+//! of the area (`j_fc_last`), reading the area as log and losing every
+//! transaction after the wrap; this does not.
+//!
 //! Not replayed, and reported instead as [`Unreplayable`]: an external
-//! journal (this crate sees one device), a journal with `fast_commit`
-//! (its replay is a separate protocol, `fc_do_one_pass`), and a journal
-//! superblock this code does not understand.
+//! journal (this crate sees one device) and a journal superblock this code
+//! does not understand.
 
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
@@ -42,6 +49,7 @@ use crate::csum;
 use crate::device::BlockDevice;
 use crate::error::Result;
 use crate::features::{CompatFeatures, IncompatFeatures};
+use crate::fast_commit::{self, Replayer, Scan, Step};
 use crate::fs::{BlockKind, Filesystem};
 use crate::journal::{get_u32_be, jbd2_incompat, off, JBD2_MAGIC, JOURNAL_SB_LEN};
 use crate::structs::superblock::ino;
@@ -82,7 +90,11 @@ const KNOWN_INCOMPAT: u32 = jbd2_incompat::REVOKE
     | jbd2_incompat::SIXTY_FOUR_BIT
     | jbd2_incompat::ASYNC_COMMIT
     | jbd2_incompat::CSUM_V2
-    | jbd2_incompat::CSUM_V3;
+    | jbd2_incompat::CSUM_V3
+    | jbd2_incompat::FAST_COMMIT;
+
+/// `JBD2_MIN_JOURNAL_BLOCKS`: the log a fast-commit area must leave.
+const MIN_JOURNAL_BLOCKS: u32 = 1024;
 
 /// Bytes of `journal_header_t`.
 const HEADER_LEN: usize = 12;
@@ -208,6 +220,11 @@ pub struct Journal {
     csum_seed: u32,
     /// One past the last block of the log (`j_last`).
     last: u32,
+    /// The fast-commit area, `j_fc_first..=j_fc_last`, under `FAST_COMMIT`.
+    fc: Option<(u32, u32)>,
+    /// Whether the filesystem has `fast_commit`, without which `e2fsck`
+    /// installs no replay callback and the area is not read.
+    fc_replay: bool,
 }
 
 /// What a replay did.
@@ -227,6 +244,8 @@ pub struct Recovery {
     pub errors: Vec<String>,
     /// The journal's `s_errno`: nonzero when the kernel had aborted it.
     pub errno: i32,
+    /// Fast-commit records replayed after the log.
+    pub fast_commit_records: u32,
 }
 
 impl Recovery {
@@ -333,11 +352,6 @@ impl Journal {
             ))));
         }
         let unknown = header.feature_incompat & !KNOWN_INCOMPAT;
-        if header.has(jbd2_incompat::FAST_COMMIT) {
-            return Ok(Err(Unreplayable(
-                "the journal uses fast_commit, which this checker does not replay".into(),
-            )));
-        }
         if unknown != 0 {
             return Ok(Err(Unreplayable(format!(
                 "unknown journal incompatible features {unknown:#x}"
@@ -389,15 +403,34 @@ impl Journal {
             ))));
         }
 
+        // e2fsck_journal_load, last: the fast-commit area after the log.
+        let mut last = header.maxlen;
+        let mut fc = None;
+        if header.has(jbd2_incompat::FAST_COMMIT) {
+            let num_fc = match header.num_fc_blks {
+                0 => fast_commit::DEFAULT_FC_BLOCKS,
+                n => n,
+            };
+            if header.maxlen < num_fc || header.maxlen - num_fc < MIN_JOURNAL_BLOCKS {
+                return Ok(Err(Unreplayable(format!(
+                    "incorrect fast commit blocks: {num_fc} of a {}-block journal",
+                    header.maxlen
+                ))));
+            }
+            last = header.maxlen - num_fc;
+            fc = Some((last + 1, header.maxlen));
+        }
         let csum_seed = csum::crc32c(!0, &header.uuid);
-        let last = header.maxlen;
-        map.truncate(last as usize);
+        map.truncate(header.maxlen as usize);
+        let fc_replay = fs.superblock().feature_compat.contains(CompatFeatures::FAST_COMMIT);
         Ok(Ok(Self {
             header,
             raw,
             map,
             csum_seed,
             last,
+            fc,
+            fc_replay,
         }))
     }
 
@@ -418,6 +451,83 @@ impl Journal {
 
     async fn read<D: BlockDevice>(&self, fs: &Filesystem<D>, block: u32) -> Result<Vec<u8>> {
         fs.read_block(self.map[block as usize]).await
+    }
+
+    /// The fast-commit area's blocks, when it is to be read.
+    fn fc_blocks(&self) -> Option<core::ops::RangeInclusive<u32>> {
+        match self.fc {
+            Some((first, last)) if self.fc_replay => Some(first..=last),
+            _ => None,
+        }
+    }
+
+    /// `fc_do_one_pass(.., PASS_SCAN)`: the records the replay will apply.
+    async fn fc_scan<D: BlockDevice>(
+        &self,
+        fs: &Filesystem<D>,
+        end: u32,
+    ) -> Result<core::result::Result<u32, String>> {
+        let Some(blocks) = self.fc_blocks() else {
+            return Ok(Ok(0));
+        };
+        let first = *blocks.start();
+        let mut scan = Scan::default();
+        for block in blocks {
+            // jread past j_total_len (s_maxlen) fails the pass.
+            if block as usize >= self.map.len() {
+                return Ok(Err("fast commit area runs past the end of the journal".into()));
+            }
+            let buf = self.read(fs, block).await?;
+            match scan.block(&buf, block - first, end) {
+                Step::Continue => {}
+                Step::Stop => break,
+                Step::Fail(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(scan.num_tags))
+    }
+
+    /// `fc_do_one_pass(.., PASS_REPLAY)`.
+    async fn fc_replay<D: BlockDevice>(
+        &self,
+        fs: &mut Filesystem<D>,
+        num_tags: u32,
+        recovery: &mut Recovery,
+    ) -> Result<core::result::Result<(), String>> {
+        let Some(blocks) = self.fc_blocks() else {
+            return Ok(Ok(()));
+        };
+        let mut bufs = Vec::new();
+        let mut past_end = false;
+        for block in blocks {
+            if block as usize >= self.map.len() {
+                past_end = true;
+                break;
+            }
+            bufs.push(self.read(fs, block).await?);
+        }
+        let mut replayer = Replayer::new(fs, num_tags);
+        let mut outcome = Ok(());
+        let mut stopped = false;
+        for buf in &bufs {
+            match replayer.block(buf).await? {
+                Step::Continue => {}
+                Step::Stop => {
+                    stopped = true;
+                    break;
+                }
+                Step::Fail(e) => {
+                    outcome = Err(e);
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if !stopped && past_end {
+            outcome = Err("fast commit area runs past the end of the journal".into());
+        }
+        recovery.fast_commit_records = replayer.tags;
+        Ok(outcome)
     }
 
     /// `jbd2_descriptor_block_csum_verify`, for descriptor and revoke blocks.
@@ -574,7 +684,10 @@ impl Journal {
     }
 
     /// Passes two and three: revoke records, then the replay, each walking the
-    /// log from `s_start` up to `end`.
+    /// log from `s_start` up to `end`. `Ok(Err(_))` is `goto failed`;
+    /// `Ok(Ok(Some(_)))` a pass that reached `done` at another transaction
+    /// than the scan, which fails the recovery but, in the replay pass, still
+    /// replays the fast commits.
     async fn revoke_or_replay<D: BlockDevice>(
         &self,
         fs: &Filesystem<D>,
@@ -582,7 +695,7 @@ impl Journal {
         revoked: &mut BTreeMap<u64, u32>,
         replay: bool,
         recovery: &mut Recovery,
-    ) -> Result<core::result::Result<(), String>> {
+    ) -> Result<core::result::Result<Option<String>, String>> {
         let mut next_commit = self.header.sequence;
         let mut next_block = self.header.start;
         while !tid_geq(next_commit, end) {
@@ -649,11 +762,11 @@ impl Journal {
             }
         }
         if next_commit != end {
-            return Ok(Err(format!(
+            return Ok(Ok(Some(format!(
                 "journal recovery ended at transaction {next_commit}, expected {end}"
-            )));
+            ))));
         }
-        Ok(Ok(()))
+        Ok(Ok(None))
     }
 
     /// Clear `s_errno`, once the caller has carried it into the filesystem's
@@ -701,7 +814,7 @@ impl Journal {
 /// The old `JBD2_FEATURE_COMPAT_CHECKSUM` (a crc32 of a transaction's data in
 /// its commit block, superseded by csum v2/v3) is not verified: a commit
 /// block is only written after the blocks it covers.
-pub async fn recover<D: BlockDevice>(fs: &Filesystem<D>, journal: &mut Journal) -> Result<Recovery> {
+pub async fn recover<D: BlockDevice>(fs: &mut Filesystem<D>, journal: &mut Journal) -> Result<Recovery> {
     let mut recovery = Recovery {
         errno: journal.header.errno,
         ..Default::default()
@@ -715,36 +828,7 @@ pub async fn recover<D: BlockDevice>(fs: &Filesystem<D>, journal: &mut Journal) 
         return Ok(recovery);
     }
 
-    let mut revoked = BTreeMap::new();
-    let outcome: core::result::Result<u32, Option<String>> = match journal
-        .scan(fs, &mut recovery)
-        .await?
-    {
-        Err(e) => Err(Some(e)),
-        Ok(end) => {
-            recovery.transactions = (start, end);
-            match journal
-                .revoke_or_replay(fs, end, &mut revoked, false, &mut recovery)
-                .await?
-            {
-                Err(e) => Err(Some(e)),
-                Ok(()) => {
-                    // A data block that fails its checksum is skipped and the
-                    // replay goes on, but the recovery as a whole has failed
-                    // (`block_error` in do_one_pass), as any error here has.
-                    let before = recovery.errors.len();
-                    match journal
-                        .revoke_or_replay(fs, end, &mut revoked, true, &mut recovery)
-                        .await?
-                    {
-                        Ok(()) if recovery.errors.len() == before => Ok(end),
-                        Ok(()) => Err(None),
-                        Err(e) => Err(Some(e)),
-                    }
-                }
-            }
-        }
-    };
+    let outcome = passes(fs, journal, &mut recovery).await?;
     let sequence = match outcome {
         // The log restarts past every transaction it held, so nothing in it
         // can be taken for a commit again.
@@ -759,6 +843,53 @@ pub async fn recover<D: BlockDevice>(fs: &Filesystem<D>, journal: &mut Journal) 
     journal.reset(fs, sequence).await?;
     fs.device().flush().await?;
     Ok(recovery)
+}
+
+/// `jbd2_journal_recover`'s three passes, each ending in its fast-commit
+/// pass where `do_one_pass` reaches `done`. `Err(None)` is a failure already
+/// recorded in `recovery.errors`.
+async fn passes<D: BlockDevice>(
+    fs: &mut Filesystem<D>,
+    journal: &Journal,
+    recovery: &mut Recovery,
+) -> Result<core::result::Result<u32, Option<String>>> {
+    let start = journal.header.sequence;
+    let end = match journal.scan(fs, recovery).await? {
+        Err(e) => return Ok(Err(Some(e))),
+        Ok(end) => end,
+    };
+    recovery.transactions = (start, end);
+    let num_tags = match journal.fc_scan(fs, end).await? {
+        Err(e) => return Ok(Err(Some(e))),
+        Ok(n) => n,
+    };
+    let mut revoked = BTreeMap::new();
+    match journal.revoke_or_replay(fs, end, &mut revoked, false, recovery).await? {
+        Err(e) | Ok(Some(e)) => return Ok(Err(Some(e))),
+        Ok(None) => {}
+    }
+    // A data block that fails its checksum is skipped and the replay goes
+    // on, but the recovery as a whole has failed (`block_error` in
+    // do_one_pass), as any error here has.
+    let before = recovery.errors.len();
+    let mismatch = match journal.revoke_or_replay(fs, end, &mut revoked, true, recovery).await? {
+        Err(e) => return Ok(Err(Some(e))),
+        Ok(m) => m,
+    };
+    let fc = journal.fc_replay(fs, num_tags, recovery).await?;
+    let mut failed = false;
+    if let Some(e) = mismatch {
+        recovery.errors.push(e);
+        failed = true;
+    }
+    if let Err(e) = fc {
+        recovery.errors.push(format!("fast commit replay failed: {e}"));
+        failed = true;
+    }
+    if failed || recovery.errors.len() != before {
+        return Ok(Err(None));
+    }
+    Ok(Ok(end))
 }
 
 #[cfg(test)]

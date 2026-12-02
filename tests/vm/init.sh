@@ -226,6 +226,55 @@ xattr_block_sharing() {
 
 xattr_block_sharing
 
+# #21: fast commits the kernel wrote, replayed. After one full commit the
+# files below are fsynced with a long commit interval, so they reach the
+# journal only as fast commits; the image copied while mounted is what a
+# crash leaves. One copy is replayed by e2fsck -fy, one by fsck-ext4 -fy:
+# both must check clean, agree outside the superblock, and ours must mount
+# with every file read back.
+fast_commit_replay() {
+    local img=/work/fc.img crash=/work/fc-crash.img theirs=/work/fc-theirs.img loop rc i n
+    truncate -s 64M "$img" || fail "fast commit: truncate"
+    mkfs-ext4 -q -t ext4 -b 4096 -O fast_commit "$img" >/work/err 2>&1 || fail "fast commit: mkfs: $(cat /work/err)"
+    loop=$(losetup -f) || fail "fast commit: no loop device"
+    losetup "$loop" "$img" || fail "fast commit: attach"
+    mount -t ext4 -o commit=600 "$loop" /mnt 2>/work/err || fail "fast commit: mount: $(cat /work/err)"
+    echo base > /mnt/base || fail "fast commit: base write"
+    sync
+    for i in 1 2 3 4 5 6 7 8; do
+        echo "fast commit $i" | dd of=/mnt/fc$i conv=fsync 2>/dev/null || fail "fast commit: fsync fc$i"
+    done
+    dd if=/dev/urandom of=/mnt/fcdata bs=64k count=4 conv=fsync 2>/dev/null || fail "fast commit: fsync fcdata"
+    md5sum /mnt/fcdata > /work/fcdata.md5
+    cp "$img" "$crash" || fail "fast commit: snapshot"
+    umount /mnt || fail "fast commit: unmount"
+    losetup -d "$loop" || fail "fast commit: detach"
+    cp "$crash" "$theirs" || fail "fast commit: copy"
+    e2fsck -fy "$theirs" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -le 1 ] || fail "fast commit: e2fsck -fy exit $rc"
+    fsck-ext4 -fy "$crash" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -le 1 ] || fail "fast commit: fsck-ext4 -fy exit $rc"
+    grep -q "fast commit records" /work/check.log \
+        || fail "fast commit: the kernel left no fast commits to replay"
+    check "$theirs" "fast commit: e2fsck's replay"
+    check "$crash" "fast commit: our replay"
+    # Bytes 1025-2048 are the primary superblock (check times, counts).
+    n=$(cmp -l "$theirs" "$crash" | awk '$1 <= 1024 || $1 > 2048' | wc -l)
+    [ "$n" -eq 0 ] || fail "fast commit: $n bytes differ from e2fsck's replay outside the superblock"
+    mount -t ext4 -o loop,ro "$crash" /mnt 2>/work/err || fail "fast commit: mount replayed: $(cat /work/err)"
+    for i in 1 2 3 4 5 6 7 8; do
+        [ "$(cat /mnt/fc$i)" = "fast commit $i" ] || fail "fast commit: fc$i lost"
+    done
+    md5sum -c -s /work/fcdata.md5 || fail "fast commit: fcdata differs"
+    umount /mnt || fail "fast commit: unmount replayed"
+    rm -f "$img" "$crash" "$theirs"
+    say "fast commit: kernel fast commits replayed by fsck-ext4 -fy as by e2fsck -fy; both clean, files read back"
+}
+
+fast_commit_replay
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \

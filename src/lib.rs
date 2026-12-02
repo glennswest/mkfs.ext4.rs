@@ -55,6 +55,7 @@
 //! | [`orphan`] | orphan inode release, as `e2fsck` runs it before checking |
 //! | [`read`] | synchronous, `no_std` read-only path over [`BlockReader`] |
 //! | [`recovery`] | JBD2 journal replay, as `e2fsck` runs it before checking |
+//! | [`fast_commit`] | fast-commit replay after the log, as `e2fsck`'s `ext4_fc_replay` |
 //! | [`params`] | `mke2fs` profiles and per-format parameters |
 //! | [`layout`] | `mke2fs` geometry |
 //! | [`journal`] | JBD2 journal creation and sizing |
@@ -85,6 +86,8 @@ pub mod csum;
 pub mod device;
 pub mod error;
 pub mod features;
+#[cfg(feature = "std")]
+pub mod fast_commit;
 #[cfg(feature = "std")]
 pub mod format;
 #[cfg(feature = "std")]

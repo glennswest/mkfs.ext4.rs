@@ -26,8 +26,9 @@
 //!    recovery is replayed, the filesystem reloaded and `needs_recovery`
 //!    cleared. A journal holding data with the flag clear is `e2fsck`'s
 //!    `PR_0_JOURNAL_RUN`: replayed when repairing, a reason to stop when
-//!    preening. A journal this checker cannot replay (external, `fast_commit`,
-//!    a superblock it does not understand) is a Serious problem, and then
+//!    preening. Fast commits after the log are replayed too
+//!    ([`crate::fast_commit`]). A journal this checker cannot replay
+//!    (external, a superblock it does not understand) is a Serious problem, and then
 //!    nothing at all is written: a repair made beneath an unreplayed journal
 //!    is what the next mount's replay would undo. A journal the kernel
 //!    aborted (`s_errno`) marks the filesystem as having errors.
@@ -725,12 +726,23 @@ async fn journal_stage<D: BlockDevice>(
         0,
         "journal-recovered",
         Severity::Info,
-        format!(
-            "recovering journal: {} transactions, {} blocks replayed, {} revoked",
-            recovery.transaction_count(),
-            recovery.blocks_replayed,
-            recovery.revoke_hits
-        ),
+        if recovery.fast_commit_records > 0 {
+            format!(
+                "recovering journal: {} transactions, {} blocks replayed, {} revoked, \
+                 {} fast commit records",
+                recovery.transaction_count(),
+                recovery.blocks_replayed,
+                recovery.revoke_hits,
+                recovery.fast_commit_records
+            )
+        } else {
+            format!(
+                "recovering journal: {} transactions, {} blocks replayed, {} revoked",
+                recovery.transaction_count(),
+                recovery.blocks_replayed,
+                recovery.revoke_hits
+            )
+        },
         true,
     );
     for error in recovery.errors {

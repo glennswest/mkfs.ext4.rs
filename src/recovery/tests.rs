@@ -304,7 +304,7 @@ async fn every_tag_layout_replays_its_blocks() {
         log.finish(&mut fs, true).await;
 
         let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-        let r = recover(&fs, &mut journal).await.unwrap();
+        let r = recover(&mut fs, &mut journal).await.unwrap();
         assert!(r.errors.is_empty(), "{name}: {:?}", r.errors);
         assert_eq!(r.transaction_count(), 2, "{name}");
         assert_eq!(r.blocks_replayed, 3, "{name}");
@@ -333,7 +333,7 @@ async fn a_transaction_without_its_commit_is_discarded() {
     log.finish(&mut fs, true).await;
 
     let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-    let r = recover(&fs, &mut journal).await.unwrap();
+    let r = recover(&mut fs, &mut journal).await.unwrap();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     assert_eq!(r.transaction_count(), 1);
     assert_eq!(fs.read_block(a).await.unwrap(), pattern(bs, 1, 0x11));
@@ -358,7 +358,7 @@ async fn a_revoke_stops_earlier_copies_but_not_later_ones() {
         log.finish(&mut fs, true).await;
 
         let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-        let r = recover(&fs, &mut journal).await.unwrap();
+        let r = recover(&mut fs, &mut journal).await.unwrap();
         assert!(r.errors.is_empty(), "{name}: {:?}", r.errors);
         assert_eq!(r.revokes, 2, "{name}");
         assert_eq!(r.revoke_hits, 2, "{name}");
@@ -383,7 +383,7 @@ async fn the_log_wraps_from_its_end_to_its_first_block() {
     log.finish(&mut fs, true).await;
 
     let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-    let r = recover(&fs, &mut journal).await.unwrap();
+    let r = recover(&mut fs, &mut journal).await.unwrap();
     assert!(r.errors.is_empty(), "{:?}", r.errors);
     for (home, data) in blocks {
         assert_eq!(fs.read_block(home).await.unwrap(), data);
@@ -405,7 +405,7 @@ async fn a_data_block_failing_its_checksum_is_skipped_and_the_rest_replayed() {
         fs.write_block(log.map[logged[0] as usize], &pattern(bs, 1, 0x99)).await.unwrap();
 
         let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-        let r = recover(&fs, &mut journal).await.unwrap();
+        let r = recover(&mut fs, &mut journal).await.unwrap();
         assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
         assert_eq!(fs.read_block(a).await.unwrap(), vec![0u8; bs]);
         assert_eq!(fs.read_block(b).await.unwrap(), pattern(bs, 2, 0x22));
@@ -433,7 +433,7 @@ async fn a_commit_failing_its_checksum_ends_the_replay_before_it() {
     fs.write_block(log.map[commit as usize], &torn).await.unwrap();
 
     let mut journal = Journal::open(&fs).await.unwrap().unwrap();
-    let r = recover(&fs, &mut journal).await.unwrap();
+    let r = recover(&mut fs, &mut journal).await.unwrap();
     assert_eq!(r.transaction_count(), 1);
     assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
     assert_ne!(r.errno, 0, "e2fsck records the corrupt transaction in s_errno");
@@ -442,8 +442,9 @@ async fn a_commit_failing_its_checksum_ends_the_replay_before_it() {
 }
 
 #[tokio::test]
-async fn fast_commit_and_unknown_features_are_not_replayed() {
-    for incompat in [jbd2_incompat::FAST_COMMIT, 0x8000_0000] {
+async fn unknown_features_are_not_replayed() {
+    // FAST_COMMIT was here until #21; fast_commit::tests covers it.
+    for incompat in [0x8000_0000, 0x0000_0040] {
         let dev = formatted(Profile::Ext4, 64 * MIB).await;
         let mut fs = Filesystem::open(&dev).await.unwrap();
         let mut log = LogWriter::new(&fs, incompat).await;
@@ -559,7 +560,7 @@ async fn journal_data_with_the_flag_clear_is_replayed_by_y_and_stops_p() {
 async fn an_unreplayable_journal_stops_a_repair_before_it_writes() {
     let dev = formatted(Profile::Ext4, 64 * MIB).await;
     let mut fs = Filesystem::open(&dev).await.unwrap();
-    let mut log = LogWriter::new(&fs, jbd2_incompat::FAST_COMMIT).await;
+    let mut log = LogWriter::new(&fs, 0x8000_0000).await;
     log.commit(&fs).await;
     log.finish(&mut fs, true).await;
     drop(fs);
