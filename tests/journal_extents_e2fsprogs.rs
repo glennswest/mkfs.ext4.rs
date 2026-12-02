@@ -20,7 +20,7 @@ use std::process::Command;
 
 use mkfs_ext4::device::FileDevice;
 use mkfs_ext4::format::format;
-use mkfs_ext4::params::{Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, Params, Profile};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -63,6 +63,15 @@ fn maps(img: &Path) -> Vec<String> {
     out
 }
 
+
+/// The release of the host's `mke2fs`, so ours formats as it does where
+/// releases differ (#28).
+fn host_release() -> E2fsprogs {
+    let out = Command::new("mke2fs").arg("-V").output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    E2fsprogs::parse(&text).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn large_journals_are_laid_out_as_mke2fs_lays_them_out() {
     if !(have("mke2fs") && have("e2fsck") && have("debugfs")) {
@@ -85,7 +94,10 @@ async fn large_journals_are_laid_out_as_mke2fs_lays_them_out() {
         assert!(out.status.success(), "{name}: mke2fs: {}", String::from_utf8_lossy(&out.stderr));
 
         let dev = FileDevice::create(&ours, size).await.unwrap();
-        let mut params = Params::new(Profile::Ext4).lazy_itable_init(true).zeroed_medium(true);
+        let mut params = Params::new(Profile::Ext4)
+            .lazy_itable_init(true)
+            .zeroed_medium(true)
+            .e2fsprogs(host_release());
         if let Some(f) = features {
             params = params.features(f);
         }

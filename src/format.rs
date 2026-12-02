@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::features::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
 use crate::journal::{self, JournalSuperblock};
 use crate::layout::Geometry;
-use crate::params::{JournalSize, Params};
+use crate::params::{E2fsprogs, JournalSize, Params};
 use crate::structs::dirent::{self, file_type, DirEntry};
 use crate::structs::extent::{self, Extent};
 use crate::structs::group_desc::{bg_flags, GroupDesc};
@@ -566,22 +566,48 @@ fn midpoint_journal_block<F: Fn(u64) -> bool>(geom: &Geometry, alloc: &Allocator
 /// `EXT4_ORPHAN_BLOCK_MAGIC`
 pub const ORPHAN_BLOCK_MAGIC: u32 = 0x0b10_ca04;
 
-/// `EXT4_MAX_ORPHAN_FILE_BLOCKS`
+/// The largest default orphan file before 1.47.4: 512 blocks.
 pub const MAX_ORPHAN_FILE_BLOCKS: u32 = 512;
 
 /// Bytes of `ext4_orphan_block_tail`, at the end of every orphan file block.
 pub const ORPHAN_TAIL_LEN: usize = 8;
 
-/// `ext2fs_default_orphan_file_blocks()` — how large an orphan file to make.
-pub fn default_orphan_file_blocks(blocks_count: u64) -> u32 {
-    let blks = if blocks_count < 128 * 1024 {
-        32
-    } else if blocks_count < 2 * 1024 * 1024 {
-        (blocks_count / 4096) as u32
-    } else {
-        512
+/// `ext2fs_default_orphan_file_blocks()` — how large an orphan file to make,
+/// rounded up to whole clusters, as the release `release` sizes it.
+///
+/// Up to 1.47.3: 32 blocks below 128Ki blocks, then a 4096th of the
+/// filesystem, then 512 from 2Mi blocks. 1.47.4 divides by the block size
+/// instead of 4096, and from 2Mi blocks takes
+/// `EXT4_DEFAULT_ORPHAN_FILE_SIZE / fs->blocksize` with the macro
+/// `2 << 20` unparenthesised: `2 << (20 / blocksize)`, which is 2.
+pub fn default_orphan_file_blocks(
+    blocks_count: u64,
+    block_size: u32,
+    cluster_ratio: u64,
+    release: E2fsprogs,
+) -> u32 {
+    let blks = match release {
+        E2fsprogs::V1_47_3 => {
+            if blocks_count < 128 * 1024 {
+                32
+            } else if blocks_count < 2 * 1024 * 1024 {
+                blocks_count / 4096
+            } else {
+                MAX_ORPHAN_FILE_BLOCKS as u64
+            }
+        }
+        _ => {
+            if blocks_count < 128 * 1024 {
+                32
+            } else if blocks_count < 2 << 20 {
+                blocks_count / block_size as u64
+            } else {
+                2 << (20 / block_size)
+            }
+        }
     };
-    blks.min(MAX_ORPHAN_FILE_BLOCKS)
+    let mask = cluster_ratio - 1;
+    ((blks + mask) & !mask) as u32
 }
 
 /// Inode slots one orphan block can track.
@@ -903,7 +929,12 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
     // The orphan file tracks inodes awaiting deletion so a crash does not
     // strand them. It takes the first inode after lost+found.
     let orphan_blocks = if geom.features.compat.contains(CompatFeatures::ORPHAN_FILE) {
-        default_orphan_file_blocks(geom.blocks_count)
+        default_orphan_file_blocks(
+            geom.blocks_count,
+            geom.block_size,
+            geom.cluster_ratio(),
+            params.e2fsprogs,
+        )
     } else {
         0
     };
@@ -2192,6 +2223,29 @@ mod tests {
         format(&serial, &params.clone().concurrency(1)).await.unwrap();
         format(&parallel, &params).await.unwrap();
         assert!(serial.to_vec() == parallel.to_vec());
+    }
+
+    /// `ext2fs_default_orphan_file_blocks` in each release (#28): 1.47.3's
+    /// 4096th of the filesystem capped at 512, 1.47.4's block-size share and
+    /// its two-block default past 2Mi blocks; both rounded to clusters.
+    #[test]
+    fn orphan_file_sizes_follow_each_release() {
+        use crate::params::E2fsprogs::{V1_47_3, V1_47_4};
+        let k = 1024u64;
+        for (blocks, bs, ratio, old, new) in [
+            (65_536, 1024, 1, 32, 32),
+            (262_144, 1024, 1, 64, 256),
+            (262_144, 4096, 1, 64, 64),
+            (1_048_575, 2048, 1, 255, 511),
+            (2 * k * k, 4096, 1, 512, 2),
+            (16 * k * k, 1024, 1, 512, 2),
+            (786_432, 4096, 256, 256, 256),
+            (2 * k * k, 4096, 16, 512, 16),
+            (100_000, 4096, 64, 64, 64),
+        ] {
+            assert_eq!(default_orphan_file_blocks(blocks, bs, ratio, V1_47_3), old, "{blocks}@{bs}/{ratio}");
+            assert_eq!(default_orphan_file_blocks(blocks, bs, ratio, V1_47_4), new, "{blocks}@{bs}/{ratio}");
+        }
     }
 
     #[tokio::test]

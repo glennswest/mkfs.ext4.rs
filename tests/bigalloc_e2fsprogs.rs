@@ -19,7 +19,7 @@ use mkfs_ext4::device::FileDevice;
 use mkfs_ext4::format::format;
 use mkfs_ext4::fs::Filesystem;
 use mkfs_ext4::fsck::{check, FsckOptions};
-use mkfs_ext4::params::{Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, Params, Profile};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -110,6 +110,15 @@ fn inodes(img: &Path) -> Vec<String> {
     out
 }
 
+
+/// The release of the host's `mke2fs`, so ours formats as it does where
+/// releases differ (#28).
+fn host_release() -> E2fsprogs {
+    let out = Command::new("mke2fs").arg("-V").output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    E2fsprogs::parse(&text).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn bigalloc_formats_as_mke2fs_does() {
     if !(have("mke2fs") && have("e2fsck") && have("debugfs"))
@@ -143,7 +152,7 @@ async fn bigalloc_formats_as_mke2fs_does() {
         run(cmd.arg(&theirs));
 
         let dev = FileDevice::create(&ours, size).await.unwrap();
-        let mut params = Params::new(Profile::Ext4).features("bigalloc");
+        let mut params = Params::new(Profile::Ext4).features("bigalloc").e2fsprogs(host_release());
         if let Some(c) = cluster {
             params = params.cluster_size(c);
         }

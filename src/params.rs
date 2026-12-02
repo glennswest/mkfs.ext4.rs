@@ -236,6 +236,53 @@ pub struct Params {
     /// group in flight holds its two bitmaps, so this also bounds a format's
     /// memory.
     pub concurrency: Option<usize>,
+    /// The e2fsprogs release whose `mke2fs` output to reproduce where
+    /// releases differ (#28). The newest by default.
+    pub e2fsprogs: E2fsprogs,
+}
+
+/// An e2fsprogs release this formatter reproduces, where its `mke2fs`
+/// output differs from the others'.
+///
+/// Every release writes the same filesystem but for what is listed at each
+/// variant. A differential test asks the host's `mke2fs -V`
+/// ([`E2fsprogs::parse`]) and formats for that release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[non_exhaustive]
+pub enum E2fsprogs {
+    /// 1.47.3 (2025-07-08), the release the golden images were made with,
+    /// and the same output as every 1.47 before it.
+    V1_47_3,
+    /// 1.47.4 (2026-03-06). `ext2fs_default_orphan_file_blocks` sizes the
+    /// orphan file by the block size: `blocks / block_size` from 128Ki
+    /// blocks, and past 2Mi blocks `EXT4_DEFAULT_ORPHAN_FILE_SIZE /
+    /// blocksize`, which the unparenthesised `#define ... 2 << 20` makes
+    /// `2 << (20 / blocksize)`: two blocks.
+    #[default]
+    V1_47_4,
+}
+
+impl E2fsprogs {
+    /// The release a version line names, as `mke2fs -V` or `e2fsck -V`
+    /// prints it (`mke2fs 1.47.3 (8-Jul-2025)`): the newest release here not
+    /// after it, so a 1.47.2 reads as 1.47.3 (they write the same) and a
+    /// 1.47.5 as 1.47.4. `None` without a version, or before 1.47.
+    pub fn parse(line: &str) -> Option<Self> {
+        let version = line.split_whitespace().find_map(|w| {
+            let mut parts = w.split('.').map(|p| p.parse::<u32>().ok());
+            let major = parts.next()??;
+            let minor = parts.next()??;
+            let patch = parts.next().unwrap_or(Some(0))?;
+            parts.next().is_none().then_some((major, minor, patch))
+        })?;
+        if version < (1, 47, 0) {
+            None
+        } else if version < (1, 47, 4) {
+            Some(Self::V1_47_3)
+        } else {
+            Some(Self::V1_47_4)
+        }
+    }
 }
 
 impl Default for Params {
@@ -264,6 +311,7 @@ impl Default for Params {
             resuid: 0,
             resgid: 0,
             concurrency: None,
+            e2fsprogs: E2fsprogs::default(),
         }
     }
 }
@@ -307,6 +355,12 @@ impl Params {
     /// image in a file for a 4 KiB drive) but never lower it.
     pub fn sector_size(mut self, size: u32) -> Self {
         self.sector_size = Some(size);
+        self
+    }
+
+    /// Reproduce this e2fsprogs release's `mke2fs` where releases differ.
+    pub fn e2fsprogs(mut self, release: E2fsprogs) -> Self {
+        self.e2fsprogs = release;
         self
     }
 
@@ -441,6 +495,20 @@ pub fn normalise(m: &mut FeatureMasks) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_line_names_its_release() {
+        assert_eq!(E2fsprogs::parse("mke2fs 1.47.3 (8-Jul-2025)"), Some(E2fsprogs::V1_47_3));
+        assert_eq!(
+            E2fsprogs::parse("mke2fs 1.47.4 (6-Mar-2026)\n\tUsing EXT2FS Library version 1.47.4"),
+            Some(E2fsprogs::V1_47_4)
+        );
+        assert_eq!(E2fsprogs::parse("e2fsck 1.47.0 (5-Feb-2023)"), Some(E2fsprogs::V1_47_3));
+        assert_eq!(E2fsprogs::parse("mke2fs 1.48.1"), Some(E2fsprogs::V1_47_4));
+        assert_eq!(E2fsprogs::parse("mke2fs 1.46.5 (30-Dec-2021)"), None);
+        assert_eq!(E2fsprogs::parse("mke2fs: no version here"), None);
+        assert_eq!(Params::default().e2fsprogs, E2fsprogs::V1_47_4);
+    }
 
     #[test]
     fn size_classes_match_mke2fs_thresholds() {

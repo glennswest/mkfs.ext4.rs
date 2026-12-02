@@ -19,7 +19,7 @@ use mkfs_ext4::compare::{compare, CompareOptions};
 use mkfs_ext4::device::FileDevice;
 use mkfs_ext4::format::format;
 use mkfs_ext4::fs::Filesystem;
-use mkfs_ext4::params::{JournalSize, Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, JournalSize, Params, Profile};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -52,6 +52,15 @@ fn journal_lines(img: &Path) -> Vec<String> {
         .collect()
 }
 
+
+/// The release of the host's `mke2fs`, so ours formats as it does where
+/// releases differ (#28).
+fn host_release() -> E2fsprogs {
+    let out = Command::new("mke2fs").arg("-V").output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    E2fsprogs::parse(&text).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn fast_commit_lays_out_the_journal_as_mke2fs_does() {
     if !(have("mke2fs") && have("e2fsck")) || Command::new("dumpe2fs").arg("-V").output().is_err() {
@@ -78,7 +87,7 @@ async fn fast_commit_lays_out_the_journal_as_mke2fs_does() {
 
         let dev = FileDevice::create(&ours, size).await.unwrap();
         let reference = Filesystem::open(FileDevice::open(&theirs).await.unwrap()).await.unwrap();
-        let mut params = Params::new(Profile::Ext4).features("fast_commit");
+        let mut params = Params::new(Profile::Ext4).features("fast_commit").e2fsprogs(host_release());
         if let Some(j) = journal_mib {
             params.journal = JournalSize::Blocks((j * MIB / reference.block_size() as u64) as u32);
         }

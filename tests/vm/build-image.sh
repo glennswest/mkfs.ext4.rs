@@ -18,7 +18,8 @@
 #     --url http://stormcentral.g8.lo
 #
 # Needs cargo, busybox, e2fsck, modinfo, mkfs.fat, mtools, sfdisk, gzip,
-# python3 and an OVMF Shell.efi (edk2-ovmf).
+# python3 and an OVMF Shell.efi (edk2-ovmf). E2FSPROGS=DIR takes e2fsck
+# from a pinned build (tests/e2fsprogs/build.sh) instead of the host's (#28).
 set -euo pipefail
 OUT=${1:?usage: $0 OUT.img}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -45,7 +46,9 @@ TARGET=${CARGO_TARGET_DIR:-target}/release
 install -m 755 "$TARGET/mkfs-ext4" "$TARGET/fsck-ext4" "$ROOT/bin/"
 strip "$ROOT/bin/mkfs-ext4" "$ROOT/bin/fsck-ext4" 2>/dev/null || true
 cp "$(command -v busybox)" "$ROOT/bin/busybox"
-cp -L "$(command -v e2fsck)" "$ROOT/sbin/e2fsck"
+E2FSCK=$(command -v e2fsck)
+[[ -n "${E2FSPROGS:-}" ]] && E2FSCK=$E2FSPROGS/sbin/e2fsck
+cp -L "$E2FSCK" "$ROOT/sbin/e2fsck"
 
 # Every dynamic library (and the loader) the binaries need.
 for b in "$ROOT"/bin/* "$ROOT"/sbin/*; do
@@ -80,7 +83,7 @@ addmod crc32c-intel
 addmod ext4
 printf '%s\n' "${ORDER[@]:-}" > "$ROOT/modules.order"
 echo "== modules: ${ORDER[*]:-(all built in)}"
-echo "mkfs.ext4.rs $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo '?'), e2fsck $(e2fsck -V 2>&1 | awk 'NR==1{print $2}')" > "$ROOT/build-info"
+echo "mkfs.ext4.rs $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo '?'), e2fsck $("$E2FSCK" -V 2>&1 | awk 'NR==1{print $2}')" > "$ROOT/build-info"
 install -m 755 "$HERE/init.sh" "$ROOT/init"
 
 # A newc initramfs, written without root (no mknod: headers are bytes).

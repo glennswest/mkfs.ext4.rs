@@ -120,7 +120,7 @@ pub use fs::Filesystem;
 #[cfg(feature = "std")]
 pub use fsck::{CheckScope, FsckOptions, FsckReport};
 pub use layout::Geometry;
-pub use params::{JournalSize, Params, Profile};
+pub use params::{E2fsprogs, JournalSize, Params, Profile};
 pub use error::{Error, Result};
 pub use read::{BlockReader, Ext4, ReadError};
 pub use features::{CompatFeatures, FeatureMasks, IncompatFeatures, RoCompatFeatures};

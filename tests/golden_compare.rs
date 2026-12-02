@@ -16,7 +16,7 @@ use mkfs_ext4::compare::{compare, CompareOptions, Significance};
 use mkfs_ext4::device::MemDevice;
 use mkfs_ext4::format::format;
 use mkfs_ext4::fs::Filesystem;
-use mkfs_ext4::params::{Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, Params, Profile};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -84,7 +84,12 @@ struct Case {
 }
 
 fn pinned(profile: Profile) -> Params {
-    let mut p = Params::new(profile).uuid(GOLDEN_UUID).mkfs_time(GOLDEN_TIME);
+    // The goldens are 1.47.3's output; 1.47.4 sizes the orphan file
+    // differently (ext4-256m holds one).
+    let mut p = Params::new(profile)
+        .uuid(GOLDEN_UUID)
+        .mkfs_time(GOLDEN_TIME)
+        .e2fsprogs(E2fsprogs::V1_47_3);
     p.hash_seed = Some(GOLDEN_HASH_SEED);
     p
 }

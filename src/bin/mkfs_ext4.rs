@@ -7,7 +7,7 @@ use clap::Parser;
 
 use mkfs_ext4::device::{BlockDevice, FileDevice, Prefix};
 use mkfs_ext4::format::format;
-use mkfs_ext4::params::{JournalSize, Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, JournalSize, Params, Profile};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -108,6 +108,11 @@ struct Args {
     #[arg(long)]
     mmp_update_interval: Option<u16>,
 
+    /// Write what this e2fsprogs release's mke2fs writes where releases
+    /// differ (the orphan file's size): 1.47.3 or 1.47.4, the default.
+    #[arg(long, value_name = "VERSION")]
+    e2fsprogs: Option<String>,
+
     /// Report what would be done and write nothing.
     #[arg(short = 'n', long)]
     dry_run: bool,
@@ -207,6 +212,10 @@ async fn main() -> anyhow::Result<()> {
     params.lazy_itable_init = args.lazy_itable_init;
     params.zeroed_medium = args.zeroed_medium;
     params.mmp_update_interval = args.mmp_update_interval;
+    if let Some(v) = args.e2fsprogs.as_deref() {
+        params.e2fsprogs = E2fsprogs::parse(v)
+            .ok_or_else(|| anyhow::anyhow!("--e2fsprogs {v}: not an e2fsprogs release from 1.47 on"))?;
+    }
     if args.mmp_update_interval.is_some() {
         // Asking for an interval is asking for the fence.
         params.feature_spec = Some(match params.feature_spec.take() {

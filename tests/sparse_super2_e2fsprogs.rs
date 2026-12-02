@@ -18,7 +18,7 @@ use mkfs_ext4::device::FileDevice;
 use mkfs_ext4::format::format;
 use mkfs_ext4::fs::Filesystem;
 use mkfs_ext4::fsck::{check, FsckOptions};
-use mkfs_ext4::params::{Params, Profile};
+use mkfs_ext4::params::{E2fsprogs, Params, Profile};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -48,6 +48,15 @@ fn placement(img: &Path) -> Vec<String> {
         .collect()
 }
 
+
+/// The release of the host's `mke2fs`, so ours formats as it does where
+/// releases differ (#28).
+fn host_release() -> E2fsprogs {
+    let out = Command::new("mke2fs").arg("-V").output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    E2fsprogs::parse(&text).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn sparse_super2_places_backups_as_mke2fs_does() {
     if !(have("mke2fs") && have("e2fsck")) || Command::new("dumpe2fs").arg("-V").output().is_err() {
@@ -63,7 +72,7 @@ async fn sparse_super2_places_backups_as_mke2fs_does() {
         let theirs = tmp.path().join("mke2fs.img");
 
         let dev = FileDevice::create(&ours, size).await.unwrap();
-        let params = Params::new(Profile::Ext4).features("sparse_super2");
+        let params = Params::new(Profile::Ext4).features("sparse_super2").e2fsprogs(host_release());
         format(&dev, &params).await.unwrap();
         let fs = Filesystem::open(&dev).await.unwrap();
         let groups = fs.group_count();
