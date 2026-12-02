@@ -114,7 +114,7 @@ mounted_target_guard
 superblock_checksum_repair() {
     local img=/work/checksum-repair.img loop rc
     truncate -s 256M "$img" || fail "checksum repair: truncate"
-    mkfs-ext4 -q --no-journal "$img" >/work/err 2>&1 || fail "checksum repair: mkfs: $(cat /work/err)"
+    mkfs-ext4 -q -b 4096 --no-journal "$img" >/work/err 2>&1 || fail "checksum repair: mkfs: $(cat /work/err)"
     loop=$(losetup -f) || fail "checksum repair: no loop device"
     losetup "$loop" "$img" || fail "checksum repair: attach"
     mount -t ext4 "$loop" /mnt || fail "checksum repair: first mount"

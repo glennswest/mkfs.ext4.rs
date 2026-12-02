@@ -191,7 +191,9 @@ async fn a_corrupt_primary_checksum_is_read_only_then_repaired_with_a_valid_back
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("checksum.img");
     let dev = FileDevice::create(&path, 256 * MIB).await.unwrap();
-    format(&dev, &Params::new(Profile::Ext4)).await.unwrap();
+    let mut params = Params::new(Profile::Ext4);
+    params.block_size = Some(4096);
+    format(&dev, &params).await.unwrap();
     drop(dev);
     let img = path.to_str().unwrap();
     let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
