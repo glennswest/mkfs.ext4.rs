@@ -149,6 +149,55 @@ superblock_checksum_repair() {
 
 superblock_checksum_repair
 
+# #32: an orphan file block without its magic is what the kernel refuses at
+# mount (ext4_init_orphan_info). fsck-ext4 -fn must find it and write nothing;
+# -fy must rewrite it so the kernel mounts and a file written before reads back.
+orphan_block_repair() {
+    local img=/work/orphan-repair.img loop rc off blk
+    truncate -s 32M "$img" || fail "orphan repair: truncate"
+    mkfs-ext4 -q -b 4096 -O orphan_file "$img" >/work/err 2>&1 || fail "orphan repair: mkfs: $(cat /work/err)"
+    loop=$(losetup -f) || fail "orphan repair: no loop device"
+    losetup "$loop" "$img" || fail "orphan repair: attach"
+    mount -t ext4 "$loop" /mnt || fail "orphan repair: first mount"
+    echo 'persisted before orphan repair' > /mnt/orphan-probe || fail "orphan repair: first write"
+    sync
+    umount /mnt || fail "orphan repair: first unmount"
+    # The first block whose last-but-one word is EXT4_ORPHAN_BLOCK_MAGIC.
+    off=$(od -A d -t x4 -v -w4096 "$loop" | awk '$(NF-1) == "0b10ca04" { print $1 + 0; exit }')
+    [ -n "$off" ] || fail "orphan repair: no orphan file block found"
+    blk=$((off / 4096))
+    printf '\000\000\000\000' | dd of="$loop" bs=1 seek=$((off + 4088)) conv=notrunc 2>/work/err \
+        || fail "orphan repair: corrupt block $blk: $(cat /work/err)"
+    sync
+    if mount -t ext4 "$loop" /mnt 2>/work/err; then
+        umount /mnt
+        say "orphan repair: note: this kernel mounted the corrupt orphan block"
+    fi
+    cp "$img" /work/orphan-before-no.img || fail "orphan repair: snapshot"
+    fsck-ext4 -fn "$loop" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -eq 4 ] || fail "orphan repair: -fn exit $rc"
+    grep -q "orphan file block $blk has no orphan block magic" /work/check.log \
+        || fail "orphan repair: -fn missed block $blk"
+    cmp -s "$img" /work/orphan-before-no.img || fail "orphan repair: -fn wrote"
+    fsck-ext4 -fy "$loop" >/work/check.log 2>&1
+    rc=$?
+    [ "$rc" -eq 1 ] || fail "orphan repair: -fy exit $rc"
+    grep -q "FIXED \[pass 0\] orphan file block $blk" /work/check.log \
+        || fail "orphan repair: -fy did not report the fix"
+    fsck-ext4 -fn "$loop" >/work/check.log 2>&1 || fail "orphan repair: fsck-ext4 after repair"
+    e2fsck -fn "$loop" >/work/check.log 2>&1 || fail "orphan repair: e2fsck after repair"
+    mount -t ext4 "$loop" /mnt 2>/work/err || fail "orphan repair: mount after repair: $(cat /work/err)"
+    [ "$(cat /mnt/orphan-probe)" = 'persisted before orphan repair' ] \
+        || fail "orphan repair: persisted file changed"
+    umount /mnt || fail "orphan repair: second unmount"
+    losetup -d "$loop" || fail "orphan repair: detach"
+    rm -f "$img" /work/orphan-before-no.img
+    say "orphan repair: block $blk found by -fn without a write, rewritten by -fy, both checkers clean, mounted file persisted"
+}
+
+orphan_block_repair
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \

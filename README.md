@@ -102,7 +102,10 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   orphan inodes** from the `s_last_orphan` chain and the orphan file
   (`DEVICE: Clearing orphaned inode N (uid=…, gid=…, mode=…, size=…)`, or
   `Truncating` for one still linked). Neither counts as a correction, so on
-  its own the exit is 0, as with `e2fsck`. `-n` skips the replay with
+  its own the exit is 0, as with `e2fsck`. A full check also reads every orphan
+  file block: one without the orphan block magic or with a stale checksum
+  (the kernel refuses to mount it) is reported, and `-y` rewrites it empty
+  (#32); `-p` stops on it. `-n` skips the replay with
   `e2fsck`'s warning and checks the metadata as it stands. A journal that
   needs recovery but cannot be replayed here — external, `fast_commit`, or a
   journal superblock this checker does not understand — is an error, and

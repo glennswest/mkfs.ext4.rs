@@ -470,6 +470,24 @@ pub async fn check_opened<D: BlockDevice>(
             None => return skip(fs, report, options, now).await,
         }
     }
+    // e2fsck's check_init_orphan_file: every orphan file block must carry
+    // the magic and checksum `ext4_init_orphan_info` checks at mount, or the
+    // kernel refuses the filesystem (#32). Rewritten empty when repairing,
+    // with the other repairs below, so a preen halt leaves it untouched.
+    let mut orphan_block_fixes = Vec::new();
+    for (physical, why) in orphan::bad_orphan_file_blocks(fs).await? {
+        let (code, what) = match why {
+            orphan::BadOrphanBlock::Magic => ("orphan-file-block-magic", "has no orphan block magic"),
+            orphan::BadOrphanBlock::Checksum => ("orphan-file-block-csum", "checksum does not match"),
+        };
+        orphan_block_fixes.push((report.problems.len(), physical));
+        report.push(
+            0,
+            code,
+            Severity::Fixable,
+            format!("orphan file block {physical} {what}; the kernel will not mount it"),
+        );
+    }
     pass1_inodes(fs, &mut report, &mut state).await?;
     pass2_directories(fs, &mut report, &mut state).await?;
     pass3_connectivity(fs, &mut report, &mut state).await?;
@@ -487,6 +505,10 @@ pub async fn check_opened<D: BlockDevice>(
     }
 
     if options.writes() {
+        for (index, physical) in orphan_block_fixes {
+            orphan::reinit_orphan_file_block(fs, physical).await?;
+            report.problems[index].fixed = true;
+        }
         // Link counts only from a complete count of names (#42).
         if state.names_complete {
             for (index, inum, observed) in link_fixes {
@@ -2234,6 +2256,62 @@ mod tests {
         let names = fs.read_dir(&root).await.unwrap();
         assert!(names.iter().all(|e| e.inode != orphan));
 
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(report.is_clean(), "{}", describe(&report));
+    }
+
+    /// #32: an orphan file block with no magic, and one with a stale
+    /// checksum, are what the kernel refuses at mount. A read-only check
+    /// finds both and writes nothing; a repair rewrites them empty, and the
+    /// next check is clean. No orphans are pending, so the orphan stage never
+    /// runs: this is the full check's own read of the blocks.
+    #[tokio::test]
+    async fn a_corrupt_orphan_file_block_is_found_and_rewritten() {
+        let dev = formatted(Profile::Ext4, 16 * MIB).await;
+        let fs = Filesystem::open(&dev).await.unwrap();
+        let file = fs.read_inode(fs.superblock().orphan_file_inum).await.unwrap();
+        let mut blocks = Vec::new();
+        fs.walk_blocks(&file, |b| {
+            if b.logical.is_some() {
+                blocks.push(b.physical);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fs.has_metadata_csum());
+        assert!(blocks.len() >= 2, "orphan file blocks: {blocks:?}");
+        let tail = fs.block_size() as usize - orphan::ORPHAN_TAIL_LEN;
+        let (no_magic, bad_csum) = (blocks[0], blocks[1]);
+        let mut buf = fs.read_block(no_magic).await.unwrap();
+        put_u32(&mut buf, tail, 0);
+        fs.write_block(no_magic, &buf).await.unwrap();
+        let mut buf = fs.read_block(bad_csum).await.unwrap();
+        put_u32(&mut buf, 0, 12); // a slot changed without restamping
+        fs.write_block(bad_csum, &buf).await.unwrap();
+        drop(fs);
+        async fn image(dev: &MemDevice) -> Vec<u8> {
+            let mut all = vec![0u8; 16 * MIB as usize];
+            dev.read_at(0, &mut all).await.unwrap();
+            all
+        }
+        let before = image(&dev).await;
+
+        let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        let codes: Vec<_> = report.problems.iter().map(|p| p.code).collect();
+        assert!(codes.contains(&"orphan-file-block-magic"), "{}", describe(&report));
+        assert!(codes.contains(&"orphan-file-block-csum"), "{}", describe(&report));
+        assert_eq!(report.exit_code(), 4);
+        assert!(image(&dev).await == before, "a read-only check wrote");
+
+        let report = check(&dev, &FsckOptions::repair().force(true)).await.unwrap();
+        assert_eq!(report.exit_code(), 1, "{}", describe(&report));
+        let fs = Filesystem::open(&dev).await.unwrap();
+        for b in [no_magic, bad_csum] {
+            let buf = fs.read_block(b).await.unwrap();
+            assert_eq!(get_u32(&buf, tail), orphan::ORPHAN_BLOCK_MAGIC);
+            assert!(buf[..tail].iter().all(|&x| x == 0));
+        }
+        drop(fs);
         let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
         assert!(report.is_clean(), "{}", describe(&report));
     }

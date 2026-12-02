@@ -362,7 +362,65 @@ async fn process_orphan_file<D: BlockDevice>(
     Ok(())
 }
 
-/// Empty every slot of the orphan file without releasing anything.
+/// An orphan file block the kernel would refuse at mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadOrphanBlock {
+    /// The tail lacks `EXT4_ORPHAN_BLOCK_MAGIC`.
+    Magic,
+    /// The tail's checksum does not match (`metadata_csum` only).
+    Checksum,
+}
+
+/// Every orphan file block whose tail `ext4_init_orphan_info` would refuse,
+/// as physical block and reason, in logical order (#32). Nothing when there
+/// is no orphan file, or its inode cannot be read or walked: pass 1 reports
+/// the inode itself.
+pub async fn bad_orphan_file_blocks<D: BlockDevice>(
+    fs: &Filesystem<D>,
+) -> Result<Vec<(u64, BadOrphanBlock)>> {
+    let sb = fs.superblock();
+    let file_inum = sb.orphan_file_inum;
+    if !sb.feature_compat.contains(CompatFeatures::ORPHAN_FILE)
+        || file_inum == 0
+        || file_inum > sb.inodes_count
+    {
+        return Ok(Vec::new());
+    }
+    let Ok(file) = fs.read_inode(file_inum).await else {
+        return Ok(Vec::new());
+    };
+    let Ok(blocks) = orphan_file_blocks(fs, &file).await else {
+        return Ok(Vec::new());
+    };
+    let tail = fs.block_size() as usize - ORPHAN_TAIL_LEN;
+    let mut bad = Vec::new();
+    for physical in blocks {
+        if physical == 0 || physical >= fs.superblock().blocks_count {
+            continue;
+        }
+        let buf = fs.read_block(physical).await?;
+        if get_u32(&buf, tail) != ORPHAN_BLOCK_MAGIC {
+            bad.push((physical, BadOrphanBlock::Magic));
+        } else if fs.has_metadata_csum()
+            && get_u32(&buf, tail + 4)
+                != orphan_block_csum(fs.csum_seed(), file_inum, file.generation, physical, &buf[..tail])
+        {
+            bad.push((physical, BadOrphanBlock::Checksum));
+        }
+    }
+    Ok(bad)
+}
+
+/// Rewrite one orphan file block as `mke2fs` writes it: every slot empty,
+/// the magic, and its checksum (#32). Whatever slots it held are dropped,
+/// as `e2fsck` drops them when it reinitialises a corrupt orphan file.
+pub async fn reinit_orphan_file_block<D: BlockDevice>(fs: &Filesystem<D>, physical: u64) -> Result<()> {
+    let file_inum = fs.superblock().orphan_file_inum;
+    let file = fs.read_inode(file_inum).await?;
+    let mut buf = vec![0u8; fs.block_size() as usize];
+    write_orphan_block(fs, file_inum, file.generation, physical, &mut buf).await
+}
+
 async fn clear_orphan_file<D: BlockDevice>(
     fs: &mut Filesystem<D>,
     out: &mut OrphanRelease,
