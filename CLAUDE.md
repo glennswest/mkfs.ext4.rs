@@ -15,14 +15,20 @@ specific points where the two differ.
 - **Directory:** `~/src/mkfs.ext4.rs` (the stormcentral session checkout). The
   crate covers ext2/ext3/ext4 from one code path, exactly as `mke2fs` does.
 - **Ships as:** a git dependency pinned to a release tag. It is not on
-  crates.io and has no container or golden. Consumers (2026-11-14): stormblock
+  crates.io and has no container or golden. Consumers (re-checked on GitHub
+  2026-12-02, #36): stormblock (v24.47.0)
   and fio-ext4 (rev e009cf4 = `v4.1.3`, `features = ["std"]`; stormblock since
-  v24.0.1, fio-ext4 v1.8.3), stormuefi (`v3.0.0`, no_std `read` path), stormcos
+  v24.0.1, fio-ext4 since v1.8.3, now v1.8.5), stormuefi (`v3.0.0`, no_std `read` path), stormcos
   `tools/fs-scale` (`v4.1.0`, `std`), and
   stormblock-registry through fio-ext4's re-export (its lock still resolves
   `v4.1.1`). README lists them. The
   `cli` feature also builds the `mkfs-ext4` / `fsck-ext4` binaries.
-- **Build/test:** `sc-build` (`cargo build && cargo test`). The golden,
+- **Build/test:** `sc-build` (`cargo build && cargo test`). A release or
+  issue build also runs clippy on both feature sets, exactly:
+  `cargo clippy --all-targets -- -D warnings` (default features) and
+  `cargo clippy --lib --no-default-features -- -D warnings` (the `no_std`
+  core: lib only, since the tests and examples need `std`; `--all-targets`
+  there fails with E0432, the false #26). The golden,
   sector-size, journal-floor and strict-sector suites in `tests/` need no
   privilege. The real-kernel check is `tests/vm/` through `stormcentral
   testhost boot` (see Verified). `tests/verify-on-linux.sh` loop-mounts, so it
@@ -57,12 +63,46 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
-- [ ] Issue #58 (P1): repair a primary metadata checksum mismatch in `-y`
+- [x] Issue #58 (P1): repair a primary metadata checksum mismatch in `-y`
       after verifying a checksum-valid backup has matching filesystem geometry
       and identity. Refuse writes if no matching backup can be found.
       Keep `-n` read-only; cover both on a disposable block device with a
       mounted file read after repair. Build and run the kernel VM once for the
       complete change.
+      **Done 2026-12-02** (ae0e40e, 4e6873e). sc-build on 0c3c634: 239 lib
+      tests, every suite incl. `fsck_cli::a_corrupt_primary_checksum_*`,
+      clippy both feature sets. VM run 3f0ee18586 (kernel 7.3.6): `-fn`
+      read-only, `-fy` fixed, fsck clean, mounted file persisted.
+
+- [x] Batch 2026-12-02, after #58. Each with sc-build on 0c3c634 (239 lib
+      tests, every suite, clippy both feature sets) unless noted:
+      #29 (baa9cae) the inode retry restores the block count, as
+      `ext2fs_initialize`; counts pinned to `mke2fs -n` 64 MiB–1 GiB at 4 KiB
+      sectors. #23 (f0a86ec, 0c3c634) `sparse_super2`: `s_backup_bgs` =
+      [1, last] and every has-super rule follows it;
+      `tests/sparse_super2_e2fsprogs.rs` equals `mke2fs -O sparse_super2`
+      placement 1 MiB–8 GiB, `e2fsck -fn` clean. #32 (46b3dba) fsck reads
+      every orphan file block, `-y` rewrites a bad one; VM run be63e12b4e:
+      the kernel refused the corrupt block, repaired, mounted, read back. #37
+      (c6f63aa) classic copies hold `min(first_meta_bg, desc_blocks)` under
+      meta_bg; `meta_bg_e2fsprogs` first_meta_bg 3 case. #35 (d95fd9c)
+      `mke2fs -d` 1.47.3 does not share xattr blocks, so the VM makes the
+      kernel share one on four inodes (run e72df4525e, both checkers clean).
+      #18 (231be69, a119970) `-y`/`-p` repair a descriptor checksum as
+      e2fsck does, and the preen halt goes to stderr as e2fsck prints it;
+      `fsck_cli::the_command_line_matches_real_e2fsck` pins the differences
+      left. #21 part 1 (a882486) `-O fast_commit` journal laid out as
+      `mke2fs` (`tests/fast_commit_e2fsprogs.rs`); replay is still open.
+      #62 (4f15755, aa79df2, 7981d7b), found by that test: a one-member last
+      flex group keeps `mke2fs`'s `table_offset` gap, the resize DIND comes
+      from `mke2fs`'s goal, and `s_overhead_clusters` is written (it was 0;
+      `compare` calls it incidental), equal to all seven goldens. sc-build on
+      7981d7b: 240 lib tests, every suite, clippy both feature sets. #30
+      (`formatscale`, zeroed_medium + lazy): 1 TiB writes 18,579,456 bytes
+      (#22's baseline), 7,032,832 with `meta_bg,^resize_inode` (2.6×), both
+      fsck clean; 1 PiB writes 4,834,263,040 either way, since past ~192 TiB
+      the layout is meta_bg already. Final VM run ee066b9b3a (7981d7b). #30 (c76d848) `formatscale --features`, bytes written. #36 / #27
+      docs (pins re-checked on GitHub; exact clippy commands above).
 
 - [x] Issues #56 and #57 (P2): remove unverified e2fsprogs 1.47.4 behavior
       claims from the 2026-10-13 and 2026-11-07 research notes. Keep the
@@ -513,10 +553,10 @@ to point at, not an open-ended guess about feature flags.
       lib tests (the new one among the 8 `read::tests`), every suite, clippy
       `-D warnings` on both feature sets. Unreleased (CHANGELOG).
 
-Open (2026-11-14): #37 (P3: `first_meta_bg > 0` reserves the whole table in
-each classic copy), #36 (this pin refresh), #32 and #29 and #23 (P2: fsck ignores the orphan file's
-blocks; a 4 KiB-block fs just past a 128 MiB group is refused; `sparse_super2`
-layout ignored), #35, #30, #28, #27, #22, #21, #18, #12 (P3).
+Open (2026-12-02): #22 (P3: decision on the #30 numbers), #28 (P3: e2fsprogs 1.47.4 reference; the build VMs carry 1.47.3), #21
+(P3: fast_commit replay; the formatter half is done), #12 (P3: bigalloc).
+Unreleased since v5.1.1: #58, #29, #23, #32, #37, #18, #62, #21's formatter
+half (CHANGELOG).
 
 ## Features
 
@@ -551,7 +591,10 @@ inodes, 16 MiB to 64 GiB lazy) and runs each through:
 The check after the kernel's write is the one that counts. "Mounts read-write"
 and "is writable" are different claims (stormblock#39), and only a completed
 write proves the second. Passed on nanatest1, run 660773170b (kernel 7.2.8,
-e2fsprogs 1.47.3, 69c45e4). `tests/verify-on-linux.sh` (ssh + root on its
+e2fsprogs 1.47.3, 69c45e4). Before the twelve, `init.sh` now also runs the
+mounted-target guard (#55), superblock checksum repair (#58), orphan file
+block repair (#32) and a kernel-shared xattr block (#35) on disposable loop
+devices; last passed as run ee066b9b3a (kernel 7.3.6, 7981d7b). `tests/verify-on-linux.sh` (ssh + root on its
 host) is the older form, and sessions do not run it.
 
 ## Conventions
