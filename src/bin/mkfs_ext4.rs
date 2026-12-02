@@ -277,6 +277,18 @@ fn requested_bytes(arg: &str, block_size: Option<u32>) -> anyhow::Result<u64> {
     Ok(bytes)
 }
 
+/// mke2fs: a size taken from the device is rounded down to whole pages
+/// when a page is larger than a block (`sys_page_size`), so the last
+/// partial page of a device is never part of the filesystem. A size given
+/// on the command line is taken as it is.
+fn page_rounded(bytes: u64) -> u64 {
+    #[cfg(unix)]
+    let page = rustix::param::page_size() as u64;
+    #[cfg(not(unix))]
+    let page = 4096u64;
+    bytes / page * page
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // mke2fs's usage() exits 1; clap's own exit would be 2.
@@ -406,7 +418,7 @@ async fn main() -> anyhow::Result<()> {
                 )
             }
             (Some(size), _) => size,
-            (None, Some(d)) => d.size(),
+            (None, Some(d)) => page_rounded(d.size()),
             (None, None) => unreachable!("a missing device without a size is refused above"),
         };
         let sector = device.as_ref().map_or(512, |d| d.logical_sector_size());
@@ -458,7 +470,7 @@ async fn main() -> anyhow::Result<()> {
     // One size for the format, and the format sees only that much of the
     // device (#46): it plans from the device's size, so the bound is what
     // keeps every byte past the filesystem untouched.
-    let size = asked.unwrap_or(device.size());
+    let size = asked.unwrap_or_else(|| page_rounded(device.size()));
     if size > device.size() {
         anyhow::bail!(
             "Filesystem larger than apparent device size: {size} bytes asked for, \
