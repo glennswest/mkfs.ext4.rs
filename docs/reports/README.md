@@ -4,4 +4,4 @@ One row per stormcos epic snapshot (stormcentral#2035): this repository's code a
 
 | Snapshot | Day | Rust code | Test functions | Agent hours | Lines per hour | Window (since the last snapshot) |
 |---|---|---|---|---|---|---|
-| [2026-12-05](https://github.com/glennswest/stormcos/blob/HEAD/docs/reports/stormcos-size-report-2026-12-05.pdf) | Saturday | 19,204 | 142 | 58.8 | 327 | no commits |
+| [2026-12-05](https://github.com/glennswest/stormkernel/blob/HEAD/docs/reports/stormkernel-size-report-2026-12-05.pdf) | Saturday | 19,204 | 142 | 58.8 | 327 | no commits |
