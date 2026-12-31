@@ -64,6 +64,24 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
+- [ ] Issue #86 (P1), with #68: `fsck -y` stamped a valid checksum onto a
+      descriptor with impossible pointers, after which `e2fsck` no longer took
+      the backup and lost every file. Plan, as `e2fsck`'s `main` does:
+      1. `group_descs_error` = `ext2fs_check_desc` (every bitmap and inode
+         table inside its group, or the filesystem under flex_bg, and on no
+         block other metadata holds), asked before the journal is touched and
+         again after a replay.
+      2. #68: a backup open reads the descriptors after that backup (under
+         meta_bg, each meta group's second copy), clears the UNINIT flags and
+         `itable_unused`.
+      3. On failure, `-y` and `-n` take superblock and descriptors from the
+         first backup that is itself sound and describes the same filesystem;
+         `-p` halts as before. With no such backup nothing is written.
+      4. A primary superblock that does not open is taken from a backup too,
+         and `-b BLOCK [-B SIZE]` names one.
+      5. Tests: `fsck::tests` "#86", `tests/backup_e2fsprogs.rs` (the issue's
+         recipe beside real `e2fsck`), a VM case with a mounted file.
+
 - [x] Issue #58 (P1): repair a primary metadata checksum mismatch in `-y`
       after verifying a checksum-valid backup has matching filesystem geometry
       and identity. Refuse writes if no matching backup can be found.
