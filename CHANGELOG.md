@@ -3,6 +3,19 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+## [v5.1.2] — 2026-12-30
+
+Patch release of #88 on v5.1.1, from branch `release/5.1`.
+
+### Fixed
+- **fix(format):** `resize_inode` on a filesystem too small to reserve
+  descriptor blocks (under 16 MiB at 4 KiB blocks) left inode 7 empty. Growing
+  such a filesystem past 8 GiB, the kernel logged "corrupted/inconsistent
+  resize inode" and marked it as having errors. Inode 7 now has its double
+  indirect block, as `ext2fs_create_resize_inode` makes it. Compared with
+  `mke2fs` at 1 to 16 MiB, and the kernel VM grows 1, 4 and 16 MiB ones to
+  10 GiB online (#88).
+
 ## [v5.1.1] — 2026-11-29
 
 Patch release of the verified fixes for #43–#48 and #55.

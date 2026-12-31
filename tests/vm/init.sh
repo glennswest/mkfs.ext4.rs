@@ -109,6 +109,46 @@ mounted_target_guard() {
 
 mounted_target_guard
 
+# #88: a filesystem too small to reserve descriptor blocks, grown online past
+# 8 GiB, where the kernel runs out of its one descriptor block and turns to
+# meta_bg (ext4_convert_meta_bg). With an empty inode 7 it logged "corrupted/
+# inconsistent resize inode" and marked errors: the log must stay clean.
+grow_tiny() { # size
+    local img=/work/grow.img loop blocks i
+    truncate -s "$1" "$img" || fail "grow $1: truncate"
+    mkfs-ext4 -q -t ext4 -b 4096 "$img" >/work/err 2>&1 || fail "grow $1: mkfs: $(cat /work/err)"
+    check "$img" "grow $1: as formatted"
+    truncate -s 10G "$img" || fail "grow $1: truncate to 10G"
+    loop=$(losetup -f) || fail "grow $1: no loop device"
+    losetup "$loop" "$img" || fail "grow $1: attach"
+    dmesg -c >/dev/null
+    mount -t ext4 "$loop" /mnt || fail "grow $1: mount"
+    echo "before the growth" > /mnt/before || fail "grow $1: first write"
+    resize2fs "$loop" >/work/check.log 2>&1 || fail "grow $1: resize2fs exit $?"
+    blocks=$(stat -f -c %b /mnt)
+    [ "$blocks" -gt 2200000 ] || fail "grow $1: only $blocks blocks after the growth"
+    dd if=/dev/urandom of=/mnt/after bs=1M count=32 2>/dev/null || fail "grow $1: write after"
+    i=0; while [ $i -lt 100 ]; do echo $i > /mnt/f$i || fail "grow $1: file $i"; i=$((i+1)); done
+    md5sum /mnt/after > /work/after.md5
+    sync
+    umount /mnt || fail "grow $1: unmount"
+    mount -t ext4 "$loop" /mnt || fail "grow $1: remount"
+    [ "$(cat /mnt/before)" = "before the growth" ] && md5sum -c /work/after.md5 >/dev/null 2>&1 \
+        || fail "grow $1: read back"
+    umount /mnt || fail "grow $1: second unmount"
+    dmesg > /work/check.log
+    grep -iE 'EXT4-fs (error|warning)|corrupt|inconsistent' /work/check.log && fail "grow $1: the kernel complained"
+    grep -i 'EXT4-fs.*resized filesystem' /work/check.log | tail -1 | sed 's/^/EXT4-VERIFY kernel: /'
+    e2fsck -fn "$loop" >/work/check.log 2>&1 || fail "grow $1: e2fsck -fn after the growth (exit $?)"
+    losetup -d "$loop" || fail "grow $1: detach"
+    rm -f "$img" /work/after.md5
+    say "grow $1: grown online to 10 GiB ($blocks blocks), kernel log clean, e2fsck -fn clean, read back"
+}
+
+grow_tiny 1M
+grow_tiny 4M
+grow_tiny 16M
+
 # name : size : kernel type : mkfs-ext4 options
 for case in \
     "ext4-64m-nojournal:64M:ext4:-t ext4 --no-journal" \

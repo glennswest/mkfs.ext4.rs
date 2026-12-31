@@ -725,9 +725,11 @@ fn plan(device_size: u64, params: &Params) -> Result<Plan> {
     let lost_found_blocks = (16 * 1024u32).div_ceil(geom.block_size).clamp(1, 12);
     let lost_found_start = alloc.alloc(first_data, lost_found_blocks as u64)?;
 
-    let resize_dind = if geom.features.compat.contains(CompatFeatures::RESIZE_INODE)
-        && geom.reserved_gdt_blocks > 0
-    {
+    // Made with the feature, reserved descriptor blocks or not: a filesystem
+    // too small for any has a double indirect block that points at nothing,
+    // which is what the kernel wants to find when it grows past the
+    // descriptor blocks there are (`ext4_convert_meta_bg`, #88).
+    let resize_dind = if geom.features.compat.contains(CompatFeatures::RESIZE_INODE) {
         Some(alloc.alloc(first_data, 1)?)
     } else {
         None
@@ -1972,6 +1974,32 @@ mod tests {
         Params::new(profile)
             .uuid(*b"0123456789abcdef")
             .mkfs_time(1_700_000_000)
+    }
+
+    /// #88: with `resize_inode` and no reserved descriptor blocks, inode 7
+    /// still owns its one double indirect block, empty and in use.
+    #[tokio::test]
+    async fn a_filesystem_with_no_reserved_descriptors_has_a_resize_inode() {
+        for mib in [1, 4] {
+            let dev = MemDevice::new(mib * MIB);
+            dev.write_at(0, &vec![0xa5u8; (mib * MIB) as usize]).await.unwrap();
+            format(&dev, &fixed_params(Profile::Ext4).block_size(4096)).await.unwrap();
+            let fs = crate::fs::Filesystem::open(&dev).await.unwrap();
+            let sb = fs.superblock();
+            assert!(sb.feature_compat.contains(CompatFeatures::RESIZE_INODE));
+            assert_eq!(sb.reserved_gdt_blocks, 0, "{mib} MiB");
+            let inode = fs.read_inode(ino::RESIZE).await.unwrap();
+            assert_eq!((inode.links_count, inode.blocks), (1, 8), "{mib} MiB");
+            let pointers = inode.block_pointers();
+            let dind = pointers[crate::structs::inode::NDIR_BLOCKS + 1] as u64;
+            assert_eq!(pointers.iter().filter(|&&p| p != 0).count(), 1);
+            assert!(fs.read_block(dind).await.unwrap().iter().all(|&b| b == 0));
+            let bitmap = fs.read_block_bitmap(0).await.unwrap();
+            assert_ne!(bitmap[dind as usize / 8] & (1 << (dind % 8)), 0, "{mib} MiB");
+            let options = crate::fsck::FsckOptions::check_only().force(true);
+            let report = crate::fsck::check(&dev, &options).await.unwrap();
+            assert!(report.is_clean(), "{mib} MiB: {:?}", report.problems);
+        }
     }
 
     #[tokio::test]
