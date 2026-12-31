@@ -3,6 +3,27 @@
 ## [Unreleased]
 <!-- New unreleased changes go here -->
 
+### 2026-12-30
+
+- **fix(fsck):** a group descriptor with impossible pointers is never restamped.
+  `-y` gave it a valid checksum, after which `e2fsck` no longer turned to the
+  backup and lost every file (#86). `-y` and `-n` now go on from a backup's
+  superblock and descriptors, as `e2fsck` does after `ext2fs_check_desc`
+  fails, and write only when every inode and block in use was found through
+  them. With no sound backup of the same filesystem nothing is written. `-p`
+  still halts.
+- **feat(fsck):** a primary superblock that does not open is taken from a
+  backup too (it was exit 8), except by `-p`; `fsck-ext4 -b BLOCK [-B SIZE]`
+  and `fsck::check_backup` name the backup to use (#86).
+- **fix(fs):** `Filesystem::open_with_backup` reads the descriptors after that
+  backup, not the primary table, and clears their stale UNINIT flags and
+  `itable_unused`, as `ext2fs_open2` does (#68). `reload` reads the same
+  backup again. New: `open_with_backup_at`, `backup_block`,
+  `Superblock::backup_descriptor_block_loc`.
+- **fix(fsck):** the comparison with a backup superblock ignores
+  `orphan_present`, which the kernel sets in the primary alone, as `e2fsck`
+  does.
+
 ### 2026-12-02 — batch 1 (#63)
 
 **Breaking** (the next release is 6.0.0): `recovery::recover` takes

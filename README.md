@@ -94,7 +94,7 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   On Linux, a real format holds an exclusive open of a block target; a mounted
   or otherwise claimed block device is refused before any write. A missing or
   inaccessible target is refused as well. `-n` only reads the target.
-- `fsck-ext4 [-n|-y|-p|-a] [-f] [-v] [-t] [-C fd] DEVICE`: `-n` (the
+- `fsck-ext4 [-n|-y|-p|-a] [-f] [-v] [-t] [-C fd] [-b block [-B size]] DEVICE`: `-n` (the
   default) reports and changes nothing, and `-y` repairs. `-p` (or `-a`)
   preens, as `fsck -A` and `systemd-fsck` run it at boot: it repairs without
   asking what `e2fsck -p` does (`e2fsck`'s `PR_PREEN_OK` problems; here link
@@ -121,6 +121,20 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   a missing or mismatched backup leaves the primary unchanged and exits 4.
   `-n` reports the mismatch without writing. A serious finding does not
   promise that `-y` can repair it.
+
+  **A damaged primary is recovered from a backup** (#86), as `e2fsck` does.
+  When a group descriptor's bitmaps or inode table cannot be where it says
+  (`ext2fs_check_desc`), or the primary superblock does not open, `-y` and `-n`
+  go on from a backup superblock and the descriptors after it: `group
+  descriptors look bad (…); using the backup at block N`, or `superblock
+  invalid (…)`. The backup must be sound (checksums, descriptors) and describe
+  the same filesystem as a primary that still opens; they are tried in order.
+  A repair writes only when every inode and block in use was found that way.
+  Otherwise, or with no such backup, no repair is written and the exit is 4.
+  Such a descriptor is never restamped where it is: before #86 (5.1.1 and
+  earlier) `-y` did that, and `e2fsck` then lost every file. `-p` halts on bad
+  descriptors with 4 and on a lost superblock with 8. `-b BLOCK` names the
+  backup to use, and `-B SIZE` its block size.
 
   Before anything else, a check that may write (`-y`, `-p`) does what
   `e2fsck` does first: it **replays the journal** (`DEVICE: recovering
@@ -151,8 +165,8 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
   uncorrected, 8 operational error, or more than one of `-p`/`-a`, `-n` and
   `-y` (`e2fsck`'s "Only one of the options -p/-a, -n or -y may be
   specified."), 16 usage error. `e2fsck`'s flags this checker cannot honour —
-  `-b`, `-B`, `-c`, `-D`, `-E`, `-j`, `-k`, `-l`, `-L` and `-z` — are refused
-  by name with 16. `-r`, `-d`, `-F`, `-I` and `-P` are accepted and change
+  `-c`, `-D`, `-E`, `-j`, `-k`, `-l`, `-L` and `-z`, and `-B` without `-b` —
+  are refused by name with 16. `-r`, `-d`, `-F`, `-I` and `-P` are accepted and change
   nothing here, as they change nothing `e2fsck` writes. `-n` opens the target
   read-only. An unknown flag or a missing
   device is 16 as well, never 2 (to an `e2fsck` caller, "errors corrected,
@@ -160,7 +174,7 @@ so to have `mkfs -t ext4` / `fsck -t ext4` dispatch to them, install them as
 
   In the library, `FsckOptions::check_only()` is `e2fsck -n` and skips a
   clean filesystem; `.force(true)` makes it `-fn`. `FsckOptions::repair()` is
-  `-fy`, and `FsckOptions::preen()` is `-p`. `FsckReport::scope` says whether
+  `-fy`, and `FsckOptions::preen()` is `-p`. `fsck::check_backup` is `-b`. `FsckReport::scope` says whether
   the passes ran and why, and `FsckReport::preen_halted` that a preen stopped.
   The replay and the orphans are in `FsckReport::notes()`; `recovery` and
   `orphan` are public modules for a caller that wants either on its own.

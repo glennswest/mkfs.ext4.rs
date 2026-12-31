@@ -50,7 +50,14 @@ fn text(out: &Output) -> String {
 
 #[test]
 fn usage_errors_exit_16_never_2() {
-    for args in [&["-Q", "x"][..], &[][..], &["--no-such-flag", "x"][..], &["-C"][..]] {
+    for args in [
+        &["-Q", "x"][..],
+        &[][..],
+        &["--no-such-flag", "x"][..],
+        &["-C"][..],
+        &["-b", "first", "x"][..],
+        &["-b", "8193", "-B", "1000", "x"][..],
+    ] {
         let out = fsck(args);
         assert_eq!(code(&out), 16, "{args:?}\n{}", text(&out));
     }
@@ -69,7 +76,6 @@ async fn unsupported_e2fsck_flags_are_refused_by_name() {
     let dir = tempfile::tempdir().unwrap();
     let img = image(dir.path()).await;
     for (args, flag) in [
-        (&["-b", "8193"][..], "-b"),
         (&["-B", "4096"][..], "-B"),
         (&["-c"][..], "-c"),
         (&["-cc"][..], "-c"),

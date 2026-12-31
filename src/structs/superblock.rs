@@ -794,6 +794,24 @@ impl Superblock {
         self.group_first_block(leader) + self.group_has_super(leader) as u64
     }
 
+    /// Where descriptor block `desc_block` is read from when the superblock
+    /// came from the backup at block `backup`, as
+    /// `ext2fs_descriptor_block_loc2` answers for a `group_block` that is not
+    /// the primary's (#68): the classic table follows that backup, and a
+    /// distributed block comes from the second group of its meta block group,
+    /// or the first where there is no second.
+    pub fn backup_descriptor_block_loc(&self, desc_block: u32, backup: u64) -> u64 {
+        if !self.desc_block_is_distributed(desc_block) {
+            return backup + 1 + desc_block as u64;
+        }
+        let leader = desc_block * self.desc_per_block();
+        let first = self.group_first_block(leader) + self.group_has_super(leader) as u64;
+        if first + self.blocks_per_group as u64 >= self.blocks_count {
+            return first;
+        }
+        self.group_first_block(leader + 1) + self.group_has_super(leader + 1) as u64
+    }
+
     /// Inodes that fit in one block.
     pub fn inodes_per_block(&self) -> u32 {
         self.block_size() / self.inode_size as u32

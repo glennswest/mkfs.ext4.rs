@@ -149,6 +149,58 @@ superblock_checksum_repair() {
 
 superblock_checksum_repair
 
+# #86: the primary group descriptors, then the primary superblock, zeroed
+# under a volume with files on it. -fn must write nothing, -p must halt, and
+# -fy must recover from a backup so both checkers are clean and the kernel
+# mounts it and reads the files back.
+damaged_primary_recovery() {
+    local img=/work/backup.img loop rc part seek count sum
+    truncate -s 256M "$img" || fail "backup recovery: truncate"
+    mkfs-ext4 -q -b 1024 "$img" >/work/err 2>&1 || fail "backup recovery: mkfs: $(cat /work/err)"
+    loop=$(losetup -f) || fail "backup recovery: no loop device"
+    losetup "$loop" "$img" || fail "backup recovery: attach"
+    mount -t ext4 "$loop" /mnt || fail "backup recovery: first mount"
+    dd if=/dev/urandom of=/mnt/proof bs=64k count=40 2>/dev/null || fail "backup recovery: write"
+    mkdir /mnt/dir && echo kept > /mnt/dir/small || fail "backup recovery: mkdir"
+    sum=$(md5sum /mnt/proof | cut -d' ' -f1)
+    sync
+    umount /mnt || fail "backup recovery: first unmount"
+    for part in descriptors superblock; do
+        case "$part" in
+            descriptors) seek=2048; count=64 ;;
+            superblock) seek=1024; count=1024 ;;
+        esac
+        dd if=/dev/zero of="$loop" bs=1 seek=$seek count=$count conv=notrunc 2>/work/err \
+            || fail "backup recovery: damage $part: $(cat /work/err)"
+        sync
+        cp "$img" /work/backup-before.img || fail "backup recovery: snapshot"
+        fsck-ext4 -fn "$loop" >/work/check.log 2>&1
+        rc=$?
+        [ "$rc" -eq 4 ] || fail "backup recovery: $part: -fn exit $rc"
+        grep -q 'using the backup at block 8193' /work/check.log || fail "backup recovery: $part: -fn used no backup"
+        cmp -s "$img" /work/backup-before.img || fail "backup recovery: $part: -fn wrote"
+        fsck-ext4 -p "$loop" >/work/check.log 2>&1
+        rc=$?
+        [ "$rc" -ge 4 ] || fail "backup recovery: $part: -p exit $rc"
+        fsck-ext4 -fy "$loop" >/work/check.log 2>&1
+        rc=$?
+        [ "$rc" -eq 1 ] || fail "backup recovery: $part: -fy exit $rc"
+        sync
+        check "$loop" "backup recovery: $part"
+        mount -t ext4 "$loop" /mnt 2>/work/err || fail "backup recovery: $part: mount: $(cat /work/err)"
+        [ "$(md5sum /mnt/proof | cut -d' ' -f1)" = "$sum" ] && [ "$(cat /mnt/dir/small)" = kept ] \
+            || fail "backup recovery: $part: files changed"
+        echo "after $part" > "/mnt/after-$part" || fail "backup recovery: $part: write after repair"
+        umount /mnt || fail "backup recovery: $part: unmount"
+        check "$loop" "backup recovery: $part: after the kernel wrote"
+    done
+    losetup -d "$loop" || fail "backup recovery: detach"
+    rm -f "$img" /work/backup-before.img
+    say "backup recovery: descriptors, then superblock, zeroed: recovered by -fy, both checkers clean, files read back"
+}
+
+damaged_primary_recovery
+
 # #32: an orphan file block without its magic is what the kernel refuses at
 # mount (ext4_init_orphan_info). fsck-ext4 -fn must find it and write nothing;
 # -fy must rewrite it so the kernel mounts and a file written before reads back.

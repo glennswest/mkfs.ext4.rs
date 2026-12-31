@@ -41,6 +41,26 @@
 //! read-only check does neither: the journal is noted as skipped, and the
 //! passes see the metadata from before the replay, as `e2fsck -n` does.
 //!
+//! # Damaged descriptors, and a primary superblock that is gone
+//!
+//! A group descriptor whose bitmaps or inode table cannot be where it says
+//! (`ext2fs_check_desc`: outside its group, or outside the filesystem under
+//! flex_bg, or on a block other metadata holds) is never repaired in place.
+//! Restamping its checksum would turn damage `e2fsck` recovers from into
+//! damage it cannot see (#86). As `e2fsck` does ("Group descriptors look
+//! bad... trying backup blocks..."), a check other than a preen takes the
+//! superblock and the descriptors from a backup and goes on from those; it
+//! does the same when the primary superblock does not open at all. This
+//! checker asks more of the backup than `e2fsck`, which takes the first with
+//! the right magic: its checksums and its descriptors must be sound, and it
+//! must describe the same filesystem as a primary that still opens. The
+//! backups are tried in order until one passes.
+//!
+//! With no such backup, or when passes 1 to 4 cannot account for every inode
+//! and block from the backup's descriptors, no repair is written. A preening
+//! check halts, as `e2fsck -p` does; the journal is replayed first if it needs
+//! to be, since that is what mends a descriptor block torn by a crash.
+//!
 //! # A clean filesystem is skipped
 //!
 //! As `e2fsck` does it (`check_if_skip` in `e2fsck/unix.c`): unless the caller
@@ -88,8 +108,8 @@ use crate::bytes::{get_u32, put_u32};
 use crate::csum::{self, GroupDescCsum};
 use crate::features::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
 use crate::device::BlockDevice;
-use crate::error::Result;
-use crate::fs::Filesystem;
+use crate::error::{Error, Result};
+use crate::fs::{Filesystem, BLOCK_SIZES};
 use crate::orphan;
 use crate::recovery::{self, Journal};
 use crate::structs::dirent::{self, file_type};
@@ -399,8 +419,41 @@ impl BlockRuns {
 }
 
 /// Check a filesystem, and repair it if asked.
+///
+/// A primary superblock that does not open is taken from a backup, unless
+/// preening; see the module docs.
 pub async fn check<D: BlockDevice>(device: D, options: &FsckOptions) -> Result<FsckReport> {
-    let mut fs = Filesystem::open(device).await?;
+    let why = match Filesystem::open(&device).await {
+        Ok(mut fs) => return check_opened(&mut fs, options).await,
+        Err(e @ (Error::Corrupt { .. } | Error::NotExtFilesystem { .. })) if !options.preen => e,
+        Err(e) => return Err(e),
+    };
+    let Some((mut fs, block)) = backup_without_primary(&device).await else {
+        return Err(why);
+    };
+    let mut report = FsckReport::default();
+    report.push(
+        0,
+        "superblock-invalid",
+        Severity::Fixable,
+        format!("superblock invalid ({why}); using the backup at block {block}"),
+    );
+    check_from(&mut fs, options, report).await
+}
+
+/// Check from the superblock backup at block `backup`, and the descriptors
+/// after it: `e2fsck -b BLOCK`, with `-B SIZE` when `block_size` is given.
+/// A check that writes replaces the primary superblock and descriptors.
+pub async fn check_backup<D: BlockDevice>(
+    device: D,
+    backup: u64,
+    block_size: Option<u32>,
+    options: &FsckOptions,
+) -> Result<FsckReport> {
+    let mut fs = match block_size {
+        Some(size) => Filesystem::open_with_backup_at(device, backup, size).await?,
+        None => Filesystem::open_with_backup(device, backup).await?,
+    };
     check_opened(&mut fs, options).await
 }
 
@@ -409,7 +462,15 @@ pub async fn check_opened<D: BlockDevice>(
     fs: &mut Filesystem<D>,
     options: &FsckOptions,
 ) -> Result<FsckReport> {
-    let mut report = FsckReport::default();
+    check_from(fs, options, FsckReport::default()).await
+}
+
+/// The check, going on from what opening the filesystem already found.
+async fn check_from<D: BlockDevice>(
+    fs: &mut Filesystem<D>,
+    options: &FsckOptions,
+    mut report: FsckReport,
+) -> Result<FsckReport> {
     let now = unix_now();
 
     // Journal replay can write before pass 0. Refuse all writes when the
@@ -427,12 +488,27 @@ pub async fn check_opened<D: BlockDevice>(
         }
     }
 
+    // Descriptors nothing can be read through come from a backup, before the
+    // journal inode is looked up in one (#86).
+    if descriptor_stage(fs, options, &mut report, false).await? {
+        return Ok(report);
+    }
+
     // e2fsck_check_ext3_journal and the replay come before anything else
     // reads the metadata: the journal may hold newer copies of any of it.
+    let recovering = fs.superblock().feature_incompat.contains(IncompatFeatures::RECOVER);
     let stop = journal_stage(fs, options, &mut report).await?;
     report.inodes_count = fs.superblock().inodes_count;
     report.blocks_count = fs.superblock().blocks_count;
     if stop {
+        return Ok(report);
+    }
+    // The replay may have written descriptors, and a preening check has not
+    // settled the ones it found bad.
+    if options.writes()
+        && (recovering || report.problems.iter().any(|p| p.code == "journal-recovered"))
+        && descriptor_stage(fs, options, &mut report, true).await?
+    {
         return Ok(report);
     }
 
@@ -585,7 +661,33 @@ pub async fn check_opened<D: BlockDevice>(
         return preen_halt(fs, report).await;
     }
 
+    // Descriptors from a backup are written only once every inode and block
+    // in use has been found through them. Until then the disk is as the
+    // damage left it, and another tool still has everything to work with.
+    let unread = state.leftovers_named
+        || (!state.leftovers.is_empty() && !state.names_complete);
+    if options.writes()
+        && fs.backup_block().is_some()
+        && (unread || !state.blocks_complete || !state.inodes_complete)
+    {
+        report.push(
+            0,
+            "backup-incomplete",
+            Severity::Serious,
+            "not every inode and block in use could be found from the backup group \
+             descriptors; no repair was written"
+                .into(),
+        );
+        return Ok(report);
+    }
+
     if options.writes() {
+        if !state.leftovers.is_empty() {
+            clear_inodes(fs, &state.leftovers).await?;
+            for p in report.problems.iter_mut().filter(|p| p.code == "unwritten-inodes") {
+                p.fixed = true;
+            }
+        }
         for index in desc_csum_fixes {
             report.problems[index].fixed = true;
         }
@@ -652,8 +754,11 @@ pub async fn check_opened<D: BlockDevice>(
     if options.writes() {
         // The validated backup vouches for the primary's layout; dynamic
         // fields (including s_state) may differ, so restamp after the scan.
-        if let Some(index) = report.problems.iter().position(|p| p.code == "superblock-csum") {
-            report.problems[index].fixed = true;
+        // A primary taken from a backup is replaced by the flushes below.
+        for p in report.problems.iter_mut() {
+            if ["superblock-csum", "superblock-invalid", "group-descs-bad"].contains(&p.code) {
+                p.fixed = true;
+            }
         }
         // What e2fsck writes at the end of every full check it may write to:
         // valid if nothing is left wrong, not valid otherwise, and the check
@@ -689,13 +794,241 @@ pub async fn check_opened<D: BlockDevice>(
         sb.lastcheck = now;
         sb.mnt_count = 0;
         fs.flush_superblock().await?;
-        if report.repaired_anything() {
+        if fs.backup_block().is_some() && left_wrong {
+            // The backups are what recovered this filesystem: they stay as
+            // they are until it checks clean (EXT2_FLAG_MASTER_SB_ONLY).
+            fs.flush_primary_group_descs().await?;
+        } else if report.repaired_anything() || fs.backup_block().is_some() {
             fs.flush_group_descs().await?;
         }
         fs.device().flush().await?;
     }
 
     Ok(report)
+}
+
+/// Settle descriptors [`group_descs_error`] finds impossible (#86): adopt a
+/// backup's, or stop. Returns whether the check must stop here.
+async fn descriptor_stage<D: BlockDevice>(
+    fs: &mut Filesystem<D>,
+    options: &FsckOptions,
+    report: &mut FsckReport,
+    after_journal: bool,
+) -> Result<bool> {
+    let Some(why) = group_descs_error(fs) else {
+        return Ok(false);
+    };
+    let sb = fs.superblock();
+    // A preen may let the log mend a torn descriptor block first. Its blocks
+    // carry their own addresses; a fast commit is applied through the
+    // descriptors, so not that.
+    if options.preen
+        && !after_journal
+        && sb.feature_incompat.contains(IncompatFeatures::RECOVER)
+        && !sb.feature_compat.contains(CompatFeatures::FAST_COMMIT)
+    {
+        return Ok(false);
+    }
+
+    if !options.preen {
+        let found = find_backup(fs).await.map(Filesystem::into_state);
+        if let Some(found) = found {
+            let primary = fs.superblock().clone();
+            fs.adopt(found);
+            keep_primary_features(fs.superblock_mut(), &primary);
+            let sb = fs.superblock_mut();
+            // The backup never says so; the primary, still readable, does.
+            if primary.feature_incompat.contains(IncompatFeatures::RECOVER) {
+                sb.feature_incompat.insert(IncompatFeatures::RECOVER);
+            }
+            report.push(
+                0,
+                "group-descs-bad",
+                Severity::Fixable,
+                format!(
+                    "group descriptors look bad ({why}); using the backup at block {}",
+                    fs.backup_block().unwrap_or(0)
+                ),
+            );
+            return Ok(false);
+        }
+    }
+
+    report.inodes_count = fs.superblock().inodes_count;
+    report.blocks_count = fs.superblock().blocks_count;
+    if !options.force {
+        report.scope = CheckScope::Due("contains a file system with errors".into());
+    }
+    report.push(
+        0,
+        "group-descs-bad",
+        Severity::Serious,
+        if options.preen {
+            format!("group descriptors look bad ({why})")
+        } else {
+            format!("group descriptors look bad ({why}), and no backup can replace them")
+        },
+    );
+    // What is wrong with each, for the report only.
+    let mut state = ScanState::new(fs);
+    pass0_superblock(fs, report, &mut state).await?;
+    if options.preen {
+        *report = preen_halt(fs, core::mem::take(report)).await?;
+    }
+    Ok(true)
+}
+
+/// The features only the primary superblock tracks — the ones comparing it
+/// with a backup ignores — less those that say work is pending.
+fn keep_primary_features(sb: &mut Superblock, primary: &Superblock) {
+    sb.feature_incompat
+        .insert(primary.feature_incompat.intersection(IncompatFeatures::EXTENTS));
+    sb.feature_ro_compat.insert(
+        primary
+            .feature_ro_compat
+            .intersection(RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK),
+    );
+}
+
+/// `ext2fs_check_desc`: the first descriptor whose block bitmap, inode bitmap
+/// or inode table cannot be where it says. Each must lie inside its own
+/// group, or anywhere in the filesystem under flex_bg, and hold no block a
+/// superblock copy, a descriptor block or an earlier one of them holds.
+fn group_descs_error<D: BlockDevice>(fs: &Filesystem<D>) -> Option<String> {
+    let sb = fs.superblock();
+    if sb.blocks_per_group == 0
+        || sb.inodes_per_group == 0
+        || sb.inode_size == 0
+        || sb.inode_size as u32 > sb.block_size()
+        || sb.blocks_count <= sb.first_data_block as u64
+    {
+        // No groups, or none that can be walked: pass 0 says so.
+        return None;
+    }
+    let flex_bg = sb.feature_incompat.contains(IncompatFeatures::FLEX_BG);
+    let itable_blocks = sb.itable_blocks_per_group() as u64;
+    let mut held = BlockRuns::new(sb.blocks_count);
+    for group in 0..sb.group_count() {
+        let first = fs.group_first_block(group);
+        held.insert(first, first + fs.super_overhead(group) as u64);
+    }
+    for (group, desc) in fs.group_descs().iter().enumerate() {
+        let (first, end, place) = if flex_bg {
+            (sb.first_data_block as u64, sb.blocks_count, "the filesystem")
+        } else {
+            let first = fs.group_first_block(group as u32);
+            let end = (first + sb.blocks_per_group as u64).min(sb.blocks_count);
+            (first, end, "its group")
+        };
+        for (what, block, len) in [
+            ("block bitmap", desc.block_bitmap, 1),
+            ("inode bitmap", desc.inode_bitmap, 1),
+            ("inode table", desc.inode_table, itable_blocks),
+        ] {
+            let last = block.saturating_add(len);
+            if block < first || last > end {
+                return Some(format!("group {group} {what} at block {block} is outside {place}"));
+            }
+            if !held.insert(block, last).is_empty() {
+                return Some(format!(
+                    "group {group} {what} at block {block} is on other metadata"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The first backup that can stand in for the primary of an opened
+/// filesystem: sound in itself, and the same filesystem.
+async fn find_backup<D: BlockDevice>(fs: &Filesystem<D>) -> Option<Filesystem<&D>> {
+    for group in 1..fs.group_count() {
+        if !fs.group_has_super(group) {
+            continue;
+        }
+        let block = fs.group_first_block(group);
+        let found = sound_backup(fs.device(), group, block, fs.block_size()).await;
+        if let Some(found) = found {
+            if same_filesystem(found.superblock(), fs.superblock()) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// `e2fsck`'s `get_backup_sb` with no primary to go by: each block size, and
+/// in it the groups that hold a backup under every layout (1, and the powers
+/// of 3, 5 and 7), for groups of the default size.
+async fn backup_without_primary<D: BlockDevice>(device: &D) -> Option<(Filesystem<&D>, u64)> {
+    for block_size in BLOCK_SIZES {
+        let blocks_per_group = 8 * block_size as u64;
+        let groups = device.size() / block_size as u64 / blocks_per_group;
+        let groups = groups.min(u32::MAX as u64);
+        let mut candidates = BTreeSet::from([1u64]);
+        for base in [3u64, 5, 7] {
+            let mut group = base;
+            while group <= groups {
+                candidates.insert(group);
+                group *= base;
+            }
+        }
+        for group in candidates {
+            let block = group * blocks_per_group + u64::from(block_size == 1024);
+            if let Some(fs) = sound_backup(device, group as u32, block, block_size).await {
+                return Some((fs, block));
+            }
+        }
+    }
+    None
+}
+
+/// The filesystem as group `group`'s backup at `block` describes it, if that
+/// copy says it is that group's, every checksum it carries verifies, and its
+/// descriptors pass [`group_descs_error`].
+async fn sound_backup<D: BlockDevice>(
+    device: &D,
+    group: u32,
+    block: u64,
+    block_size: u32,
+) -> Option<Filesystem<&D>> {
+    let fs = Filesystem::open_with_backup_at(device, block, block_size).await.ok()?;
+    let sb = fs.superblock();
+    let mut raw = vec![0u8; block_size as usize];
+    device.read_at(block * block_size as u64, &mut raw).await.ok()?;
+    let sound = sb.blocks_count > 0
+        && group < fs.group_count()
+        && fs.group_first_block(group) == block
+        && sb.block_group_nr as u32 == group.min(u16::MAX as u32)
+        && sb.verify_checksum(&raw[..SUPERBLOCK_LEN])
+        && fs.backup_descs_verified()
+        && group_descs_error(&fs).is_none();
+    sound.then_some(fs)
+}
+
+/// Zero inode-table entries, as `e2fsck` clears an inode that holds garbage.
+async fn clear_inodes<D: BlockDevice>(fs: &Filesystem<D>, inodes: &BTreeSet<u32>) -> Result<()> {
+    let inode_size = fs.superblock().inode_size as usize;
+    // Ascending inodes share table blocks: each is written once.
+    let mut held: Option<(u64, Vec<u8>)> = None;
+    for &inum in inodes {
+        let (_, block, offset) = fs.inode_location(inum)?;
+        let mut buf = match held.take() {
+            Some((at, buf)) if at == block => buf,
+            previous => {
+                if let Some((at, buf)) = previous {
+                    fs.write_block(at, &buf).await?;
+                }
+                fs.read_block(block).await?
+            }
+        };
+        buf[offset..offset + inode_size].fill(0);
+        held = Some((block, buf));
+    }
+    if let Some((at, buf)) = held {
+        fs.write_block(at, &buf).await?;
+    }
+    Ok(())
 }
 
 /// The journal, before anything else: `e2fsck_check_ext3_journal`, then
@@ -807,6 +1140,10 @@ async fn journal_stage<D: BlockDevice>(
     let recovery = recovery::recover(fs, &mut journal).await?;
     // The superblock and descriptors are journalled like any other block.
     fs.reload().await?;
+    if fs.backup_block().is_some() {
+        // Read from the backup again, which lacks what `sb` was given.
+        keep_primary_features(fs.superblock_mut(), &sb);
+    }
     let sb = fs.superblock_mut();
     sb.feature_incompat.remove(IncompatFeatures::RECOVER);
     if !recovery.errors.is_empty() {
@@ -966,6 +1303,10 @@ async fn check_due<D: BlockDevice>(
     if sb.last_orphan != 0 || sb.feature_ro_compat.contains(RoCompatFeatures::ORPHAN_PRESENT) {
         return Ok(Some("has orphan inodes to release".into()));
     }
+    // Asked for by `-b`: the primary is what the check is to replace.
+    if fs.backup_block().is_some() {
+        return Ok(Some("is being checked from a backup superblock".into()));
+    }
     // e2fsck compares against the backup only when it could rewrite the
     // backups, so never on a read-only check.
     if options.writes() && backup_superblock_differs(fs).await? {
@@ -998,8 +1339,6 @@ async fn check_due<D: BlockDevice>(
 /// UUID.
 async fn backup_superblock_differs<D: BlockDevice>(fs: &Filesystem<D>) -> Result<bool> {
     let sb = fs.superblock();
-    let incompat_ignore = IncompatFeatures::EXTENTS | IncompatFeatures::RECOVER;
-    let ro_ignore = RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK;
     for group in 1..fs.group_count() {
         if !fs.group_has_super(group) {
             continue;
@@ -1009,10 +1348,10 @@ async fn backup_superblock_differs<D: BlockDevice>(fs: &Filesystem<D>) -> Result
             continue;
         };
         return Ok(backup.feature_compat != sb.feature_compat
-            || backup.feature_incompat.difference(incompat_ignore)
-                != sb.feature_incompat.difference(incompat_ignore)
-            || backup.feature_ro_compat.difference(ro_ignore)
-                != sb.feature_ro_compat.difference(ro_ignore)
+            || backup.feature_incompat.difference(INCOMPAT_IGNORE)
+                != sb.feature_incompat.difference(INCOMPAT_IGNORE)
+            || backup.feature_ro_compat.difference(RO_COMPAT_IGNORE)
+                != sb.feature_ro_compat.difference(RO_COMPAT_IGNORE)
             || backup.blocks_count != sb.blocks_count
             || backup.inodes_count != sb.inodes_count
             || backup.uuid != sb.uuid);
@@ -1035,25 +1374,38 @@ async fn valid_matching_superblock_backup<D: BlockDevice>(fs: &Filesystem<D>) ->
         if !backup.verify_checksum(&block[..SUPERBLOCK_LEN]) || backup.block_group_nr as u32 != group {
             continue;
         }
-        if backup.uuid == sb.uuid
-            && backup.blocks_count == sb.blocks_count
-            && backup.inodes_count == sb.inodes_count
-            && backup.first_data_block == sb.first_data_block
-            && backup.log_block_size == sb.log_block_size
-            && backup.blocks_per_group == sb.blocks_per_group
-            && backup.inodes_per_group == sb.inodes_per_group
-            && backup.inode_size == sb.inode_size
-            && backup.desc_size() == sb.desc_size()
-            && backup.feature_compat == sb.feature_compat
-            && backup.feature_incompat.difference(IncompatFeatures::EXTENTS | IncompatFeatures::RECOVER)
-                == sb.feature_incompat.difference(IncompatFeatures::EXTENTS | IncompatFeatures::RECOVER)
-            && backup.feature_ro_compat.difference(RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK)
-                == sb.feature_ro_compat.difference(RoCompatFeatures::LARGE_FILE | RoCompatFeatures::DIR_NLINK)
-        {
+        if same_filesystem(&backup, sb) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Features the kernel sets in the primary superblock alone, which a backup
+/// is not compared on: `e2fsck`'s `FEATURE_INCOMPAT_IGNORE`.
+const INCOMPAT_IGNORE: IncompatFeatures =
+    IncompatFeatures::EXTENTS.union(IncompatFeatures::RECOVER);
+/// `e2fsck`'s `FEATURE_RO_COMPAT_IGNORE`.
+const RO_COMPAT_IGNORE: RoCompatFeatures = RoCompatFeatures::LARGE_FILE
+    .union(RoCompatFeatures::DIR_NLINK)
+    .union(RoCompatFeatures::ORPHAN_PRESENT);
+
+/// Whether two superblocks describe the same filesystem, laid out the same.
+fn same_filesystem(backup: &Superblock, sb: &Superblock) -> bool {
+    backup.uuid == sb.uuid
+        && backup.blocks_count == sb.blocks_count
+        && backup.inodes_count == sb.inodes_count
+        && backup.first_data_block == sb.first_data_block
+        && backup.log_block_size == sb.log_block_size
+        && backup.blocks_per_group == sb.blocks_per_group
+        && backup.inodes_per_group == sb.inodes_per_group
+        && backup.inode_size == sb.inode_size
+        && backup.desc_size() == sb.desc_size()
+        && backup.feature_compat == sb.feature_compat
+        && backup.feature_incompat.difference(INCOMPAT_IGNORE)
+            == sb.feature_incompat.difference(INCOMPAT_IGNORE)
+        && backup.feature_ro_compat.difference(RO_COMPAT_IGNORE)
+            == sb.feature_ro_compat.difference(RO_COMPAT_IGNORE)
 }
 
 /// Skip a clean filesystem, as `e2fsck` does once `check_if_skip` finds no
@@ -1165,6 +1517,13 @@ struct ScanState {
     /// Whether pass 1 read every inode that may be in use (false for the
     /// same skipped inodes), so the inode bitmap and counts can be rebuilt.
     inodes_complete: bool,
+    /// Inode-table entries a backup's descriptors say were never used, and
+    /// that hold something without an inode's checksum: what the medium held
+    /// before a lazily initialised table (#86). Not in use, and zeroed by a
+    /// repair, since the descriptors no longer say to skip them.
+    leftovers: BTreeSet<u32>,
+    /// A directory names one of `leftovers`, so it was a real inode after all.
+    leftovers_named: bool,
     /// Whether pass 2 read every directory block, so the names counted are
     /// every name there is and link counts can be set from them.
     names_complete: bool,
@@ -1208,6 +1567,8 @@ impl ScanState {
             untrusted_groups: BTreeSet::new(),
             blocks_complete: true,
             inodes_complete: true,
+            leftovers: BTreeSet::new(),
+            leftovers_named: false,
             names_complete: true,
             xattr_blocks: BTreeMap::new(),
             refcount_fixes: Vec::new(),
@@ -1397,7 +1758,8 @@ async fn pass0_superblock<D: BlockDevice>(
     }
 
     // The superblock's own checksum, when it carries one.
-    if sb.has_metadata_csum() {
+    // One that did not open at all has been reported as such.
+    if sb.has_metadata_csum() && !report.problems.iter().any(|p| p.code == "superblock-invalid") {
         let buf = fs.read_superblock_raw().await?;
         if !sb.verify_checksum(&buf) {
             report.push(
@@ -1449,16 +1811,7 @@ async fn pass0_superblock<D: BlockDevice>(
 
         // The descriptor checksum.
         if fs.csum_scheme() != GroupDescCsum::None {
-            let desc_size = sb.desc_size() as usize;
-            let mut buf = vec![0u8; desc_size];
-            desc.encode_into(&mut buf, desc_size);
-            let expect = csum::group_desc_csum(
-                fs.csum_scheme(),
-                fs.csum_seed(),
-                &sb.uuid,
-                group,
-                &buf,
-            );
+            let expect = fs.group_desc_csum(group, desc);
             if desc.checksum != expect {
                 state.untrusted_groups.insert(group);
                 report.push(
@@ -1570,9 +1923,18 @@ async fn pass1_inodes<D: BlockDevice>(
             }
 
             let raw = fs.read_inode_raw(inum).await?;
+            let reserved = inum < sb.first_ino;
+            if !reserved
+                && within >= sb.inodes_per_group - fs.never_used(group)
+                && fs.has_metadata_csum()
+                && raw.iter().any(|&b| b != 0)
+                && !Inode::verify_checksum(&raw, inode_size, true, fs.csum_seed(), inum)?
+            {
+                state.leftovers.insert(inum);
+                continue;
+            }
             let inode = Inode::decode(&raw, inode_size)?;
 
-            let reserved = inum < sb.first_ino;
             let in_use = reserved || inode.links_count > 0;
             if !in_use {
                 continue;
@@ -1723,6 +2085,18 @@ async fn pass1_inodes<D: BlockDevice>(
                 }
             }
         }
+    }
+
+    if !state.leftovers.is_empty() {
+        report.push(
+            1,
+            "unwritten-inodes",
+            Severity::Fixable,
+            format!(
+                "{} inode table entries that were never written hold old data",
+                state.leftovers.len()
+            ),
+        );
     }
 
     // Every reference to a shared attribute block found, against the count
@@ -2031,6 +2405,7 @@ async fn pass2_directories<D: BlockDevice>(
                 }
             }
             if !state.inodes_in_use.contains(&entry.inode) {
+                state.leftovers_named |= state.leftovers.contains(&entry.inode);
                 report.push(
                     2,
                     "entry-points-at-free-inode",
@@ -3722,5 +4097,270 @@ mod tests {
 
         let report = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
         assert!(codes(&report).contains(&"unwalkable-block-map"), "{}", describe(&report));
+    }
+
+    /// The whole device.
+    async fn bytes_of(dev: &MemDevice) -> Vec<u8> {
+        let mut all = vec![0u8; dev.size() as usize];
+        dev.read_at(0, &mut all).await.unwrap();
+        all
+    }
+
+    /// Zero `len` bytes at `at`.
+    async fn wipe(dev: &MemDevice, at: u64, len: usize) {
+        dev.write_at(at, &vec![0u8; len]).await.unwrap();
+    }
+
+    /// 1 KiB blocks: the descriptors start at byte 2048, and group 1's backup
+    /// is block 8193.
+    async fn small_blocks(profile: Profile, features: &str, size: u64) -> MemDevice {
+        let dev = MemDevice::new(size);
+        let params = Params::new(profile)
+            .block_size(1024)
+            .features(features)
+            .uuid(*b"0123456789abcdef")
+            .mkfs_time(1_700_000_000);
+        format(&dev, &params).await.unwrap();
+        dev
+    }
+
+    /// Where every bitmap and inode table is.
+    async fn pointers(dev: &MemDevice) -> Vec<(u64, u64, u64)> {
+        let fs = Filesystem::open(dev).await.unwrap();
+        fs.group_descs()
+            .iter()
+            .map(|d| (d.block_bitmap, d.inode_bitmap, d.inode_table))
+            .collect()
+    }
+
+    /// `-fn` finds `code` and writes nothing, `-fy` repairs it, and then the
+    /// filesystem checks clean with its metadata where it was.
+    async fn recovers(what: &str, dev: &MemDevice, code: &str, want: &[(u64, u64, u64)]) {
+        let before = bytes_of(dev).await;
+        let report = check(dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(codes(&report).contains(&code), "{what}:\n{}", describe(&report));
+        assert_eq!(report.exit_code(), 4, "{what}:\n{}", describe(&report));
+        assert!(bytes_of(dev).await == before, "{what}: a read-only check wrote");
+
+        let report = check(dev, &FsckOptions::repair()).await.unwrap();
+        assert_eq!(report.exit_code(), 1, "{what}:\n{}", describe(&report));
+        assert_eq!(pointers(dev).await, want, "{what}");
+        let fs = Filesystem::open(dev).await.unwrap();
+        assert_eq!(fs.superblock().block_group_nr, 0, "{what}");
+        let report = check(dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(report.is_clean(), "{what}: after repair:\n{}", describe(&report));
+    }
+
+    /// #86: descriptors with impossible pointers are replaced from a backup,
+    /// under each checksum scheme, in the classic table and under meta_bg.
+    #[tokio::test]
+    async fn damaged_descriptors_are_taken_from_a_backup() {
+        let layouts = [
+            (Profile::Ext4, ""),
+            (Profile::Ext4, "^metadata_csum,uninit_bg"),
+            (Profile::Ext4, "meta_bg,^resize_inode"),
+            (Profile::Ext3, ""),
+            (Profile::Ext2, ""),
+        ];
+        for (profile, features) in layouts {
+            for (damage, at, len) in [("group 0's", 2048, 32), ("the first block of", 2048, 1024)] {
+                let what = format!("{} {features}: {damage} descriptors", profile.name());
+                let dev = small_blocks(profile, features, 64 * MIB).await;
+                let want = pointers(&dev).await;
+                wipe(&dev, at, len).await;
+                recovers(&what, &dev, "group-descs-bad", &want).await;
+            }
+        }
+    }
+
+    /// A pointer that is wrong under a valid checksum — what this checker used
+    /// to leave behind (#86) — is caught too, by where it points.
+    #[tokio::test]
+    async fn a_stamped_impossible_descriptor_is_taken_from_a_backup() {
+        for on_metadata in [false, true] {
+            let dev = small_blocks(Profile::Ext4, "", 64 * MIB).await;
+            let want = pointers(&dev).await;
+            let mut fs = Filesystem::open(&dev).await.unwrap();
+            let other = fs.group_descs()[1].inode_table;
+            fs.group_descs_mut()[2].block_bitmap = if on_metadata { other } else { 1 << 30 };
+            fs.flush_primary_group_descs().await.unwrap();
+            recovers("stamped", &dev, "group-descs-bad", &want).await;
+        }
+    }
+
+    /// Preening halts on it: only the superblock is written, to record the
+    /// errors, and a repair afterwards still recovers everything.
+    #[tokio::test]
+    async fn preening_halts_on_damaged_descriptors() {
+        let dev = small_blocks(Profile::Ext4, "", 64 * MIB).await;
+        let want = pointers(&dev).await;
+        wipe(&dev, 2048, 64).await;
+        let before = bytes_of(&dev).await;
+        let report = check(&dev, &FsckOptions::preen()).await.unwrap();
+        assert!(report.preen_halted, "{}", describe(&report));
+        assert_eq!(report.exit_code(), 4);
+        let after = bytes_of(&dev).await;
+        assert!(before[..1024] == after[..1024] && before[2048..] == after[2048..]);
+        let fs = Filesystem::open(&dev).await.unwrap();
+        assert_ne!(fs.superblock().state & state::ERROR_FS, 0);
+        recovers("after a preen", &dev, "group-descs-bad", &want).await;
+    }
+
+    /// With no backup fit to use, nothing at all is written: not where every
+    /// backup is damaged as well, not where there is only one group, and not
+    /// where the backup is some other filesystem's.
+    #[tokio::test]
+    async fn damaged_descriptors_without_a_backup_are_left_alone() {
+        let refused = |what: &'static str, dev: MemDevice| async move {
+            wipe(&dev, 2048, 64).await;
+            let before = bytes_of(&dev).await;
+            let report = check(&dev, &FsckOptions::repair()).await.unwrap();
+            assert_eq!(report.exit_code(), 4, "{what}:\n{}", describe(&report));
+            assert!(!report.repaired_anything(), "{what}:\n{}", describe(&report));
+            assert!(codes(&report).contains(&"bad-desc-pointer"), "{what}");
+            assert!(bytes_of(&dev).await == before, "{what}: written");
+        };
+
+        // 16 MiB is two groups, so group 1's is the only backup.
+        let dev = small_blocks(Profile::Ext4, "", 16 * MIB).await;
+        wipe(&dev, 8194 * 1024, 64).await;
+        refused("damaged backup", dev).await;
+
+        refused("one group", small_blocks(Profile::Ext4, "", 8 * MIB).await).await;
+
+        let dev = small_blocks(Profile::Ext4, "", 16 * MIB).await;
+        let mut fs = Filesystem::open(&dev).await.unwrap();
+        fs.superblock_mut().uuid = *b"another uuid 456";
+        fs.flush_superblock().await.unwrap();
+        drop(fs);
+        refused("another filesystem's backup", dev).await;
+    }
+
+    /// The first backup is damaged and the next one is not.
+    #[tokio::test]
+    async fn a_damaged_backup_is_passed_over() {
+        let dev = small_blocks(Profile::Ext4, "", 64 * MIB).await;
+        let want = pointers(&dev).await;
+        wipe(&dev, 2048, 1024).await;
+        wipe(&dev, 8194 * 1024, 1024).await;
+        recovers("second backup", &dev, "group-descs-bad", &want).await;
+    }
+
+    /// A primary superblock that is gone, alone and with its descriptors, at
+    /// two block sizes. A preen does not go looking, as `e2fsck -p` does not.
+    #[tokio::test]
+    async fn a_lost_primary_superblock_is_taken_from_a_backup() {
+        for (block_size, size) in [(1024u32, 64 * MIB), (4096, 256 * MIB)] {
+            for descs_too in [false, true] {
+                let dev = MemDevice::new(size);
+                let params = Params::new(Profile::Ext4)
+                    .block_size(block_size)
+                    .uuid(*b"0123456789abcdef");
+                format(&dev, &params).await.unwrap();
+                let want = pointers(&dev).await;
+                wipe(&dev, 1024, 1024).await;
+                if descs_too {
+                    wipe(&dev, 2048.max(block_size as u64), 1024).await;
+                }
+                assert!(check(&dev, &FsckOptions::preen()).await.is_err());
+                let what = format!("{block_size}, descriptors too: {descs_too}");
+                recovers(&what, &dev, "superblock-invalid", &want).await;
+            }
+        }
+        // And something that never was one stays an error.
+        let blank = MemDevice::new(64 * MIB);
+        assert!(check(&blank, &FsckOptions::repair()).await.is_err());
+        assert!(bytes_of(&blank).await.iter().all(|&b| b == 0));
+    }
+
+    /// Inode tables left unwritten on a used medium: the backup's descriptors
+    /// no longer say which, so what they hold is told from an inode by its
+    /// checksum, and zeroed.
+    #[tokio::test]
+    async fn unwritten_inode_tables_are_not_taken_for_inodes() {
+        let dev = MemDevice::new(64 * MIB);
+        dev.write_at(0, &vec![0xa5u8; 64 * MIB as usize]).await.unwrap();
+        let params = Params::new(Profile::Ext4)
+            .block_size(1024)
+            .uuid(*b"0123456789abcdef")
+            .lazy_itable_init(true);
+        format(&dev, &params).await.unwrap();
+        let want = pointers(&dev).await;
+        wipe(&dev, 2048, 64).await;
+        recovers("lazy", &dev, "unwritten-inodes", &want).await;
+    }
+
+    /// An inode made since the backup was written, in inodes the backup calls
+    /// never used, is found and kept — and if it is damaged, nothing is
+    /// repaired from descriptors that cannot account for it.
+    #[tokio::test]
+    async fn an_inode_newer_than_the_backup_is_kept() {
+        for damaged in [false, true] {
+            let dev = small_blocks(Profile::Ext4, "", 64 * MIB).await;
+            let fs = Filesystem::open(&dev).await.unwrap();
+            // An empty file, inode 13, named in lost+found's first block.
+            let lpf = fs.read_inode(11).await.unwrap();
+            let file = Inode {
+                mode: mode::IFREG | 0o644,
+                links_count: 1,
+                ..Inode::default()
+            };
+            fs.write_inode(13, &file).await.unwrap();
+            let at = fs.resolve_block(&lpf, 0).await.unwrap().unwrap();
+            let mut block = fs.read_block(at).await.unwrap();
+            // ".." keeps 12 bytes and the new name takes the rest.
+            let rest = u16::from_le_bytes([block[16], block[17]]) - 12;
+            block[16..18].copy_from_slice(&12u16.to_le_bytes());
+            block[24..28].copy_from_slice(&13u32.to_le_bytes());
+            block[28..30].copy_from_slice(&rest.to_le_bytes());
+            block[30] = 5;
+            block[31] = file_type::REG_FILE;
+            block[32..37].copy_from_slice(b"proof");
+            fs.stamp_dir_block(&mut block, 11, lpf.generation);
+            fs.write_block(at, &block).await.unwrap();
+            if damaged {
+                let (_, at, offset) = fs.inode_location(13).unwrap();
+                let mut block = fs.read_block(at).await.unwrap();
+                block[offset + 4] ^= 1;
+                fs.write_block(at, &block).await.unwrap();
+            }
+            drop(fs);
+            wipe(&dev, 2048, 64).await;
+
+            let before = bytes_of(&dev).await;
+            let report = check(&dev, &FsckOptions::repair()).await.unwrap();
+            if damaged {
+                assert!(codes(&report).contains(&"backup-incomplete"), "{}", describe(&report));
+                assert_eq!(report.exit_code(), 4);
+                assert!(!report.repaired_anything(), "{}", describe(&report));
+                assert!(bytes_of(&dev).await == before, "written");
+                continue;
+            }
+            assert_eq!(report.exit_code(), 1, "{}", describe(&report));
+            let fs = Filesystem::open(&dev).await.unwrap();
+            assert_eq!(fs.resolve_path("/lost+found/proof").await.unwrap(), Some(13));
+            let bitmap = fs.read_inode_bitmap(0).await.unwrap();
+            assert_ne!(bitmap[1] & (1 << 4), 0, "inode 13 free");
+            let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+            assert!(again.is_clean(), "{}", describe(&again));
+        }
+    }
+
+    /// `-b`: a check from a named backup is never skipped, and one that
+    /// writes puts the primary right from it.
+    #[tokio::test]
+    async fn a_named_backup_replaces_the_primary() {
+        let dev = small_blocks(Profile::Ext4, "", 64 * MIB).await;
+        let want = pointers(&dev).await;
+        wipe(&dev, 1024, 2048).await;
+        let yes = FsckOptions { repair: true, ..FsckOptions::default() };
+        assert!(check_backup(&dev, 8192, None, &yes).await.is_err());
+        assert!(check_backup(&dev, 8193, Some(4096), &yes).await.is_err());
+        let report = check_backup(&dev, 24577, Some(1024), &yes).await.unwrap();
+        assert!(!report.skipped());
+        assert_eq!(report.exit_code(), 1, "{}", describe(&report));
+        assert_eq!(pointers(&dev).await, want);
+        let again = check(&dev, &FsckOptions::check_only().force(true)).await.unwrap();
+        assert!(again.is_clean(), "{}", describe(&again));
     }
 }

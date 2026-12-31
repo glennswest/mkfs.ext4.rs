@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::features::{IncompatFeatures, RoCompatFeatures};
 use crate::structs::dirent::{self, DirEntry};
 use crate::structs::extent::{self, Extent, ExtentHeader, ExtentIdx};
-use crate::structs::group_desc::GroupDesc;
+use crate::structs::group_desc::{bg_flags, GroupDesc};
 use crate::structs::htree;
 use crate::structs::inode::{iflags, Inode, N_BLOCKS, NDIR_BLOCKS};
 use crate::structs::superblock::{Superblock, SUPERBLOCK_LEN, SUPERBLOCK_OFFSET};
@@ -69,6 +69,32 @@ pub struct Filesystem<D: BlockDevice> {
     group_descs: Vec<GroupDesc>,
     csum_scheme: GroupDescCsum,
     csum_seed: u32,
+    /// The block of the superblock backup all this was read from.
+    backup: Option<u64>,
+    never_used: Vec<u32>,
+    backup_descs_verified: bool,
+}
+
+/// A [`Filesystem`] without its device.
+pub(crate) struct FsState {
+    superblock: Superblock,
+    group_descs: Vec<GroupDesc>,
+    csum_scheme: GroupDescCsum,
+    csum_seed: u32,
+    backup: Option<u64>,
+    never_used: Vec<u32>,
+    backup_descs_verified: bool,
+}
+
+/// Every block size the format has (`EXT2_MIN_BLOCK_SIZE` to
+/// `EXT2_MAX_BLOCK_SIZE`), the order `e2fsck` tries them in.
+pub(crate) const BLOCK_SIZES: [u32; 7] = [1024, 2048, 4096, 8192, 16384, 32768, 65536];
+
+fn no_backup(block: u64) -> Error {
+    Error::corrupt(
+        "superblock",
+        format!("no usable superblock backup at block {block}"),
+    )
 }
 
 impl<D: BlockDevice> Filesystem<D> {
@@ -84,12 +110,17 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut head = vec![0u8; span as usize];
         device.read_at(0, &mut head).await?;
         let superblock = Superblock::decode(&head[SUPERBLOCK_OFFSET as usize..][..SUPERBLOCK_LEN])?;
-        Self::with_superblock(device, superblock).await
+        Self::with_superblock(device, superblock, None).await
     }
 
     /// Finish opening from a decoded superblock: refuse geometry nothing can
-    /// walk (#41), then derive the checksum scheme and read the descriptors.
-    async fn with_superblock(device: D, superblock: Superblock) -> Result<Self> {
+    /// walk (#41), then derive the checksum scheme and read the descriptors —
+    /// from after `backup` when the superblock is the copy at that block.
+    async fn with_superblock(
+        device: D,
+        superblock: Superblock,
+        backup: Option<u64>,
+    ) -> Result<Self> {
         superblock.check_geometry(Some(device.size()))?;
         let mut fs = Self {
             device,
@@ -97,10 +128,57 @@ impl<D: BlockDevice> Filesystem<D> {
             group_descs: Vec::new(),
             csum_scheme: GroupDescCsum::None,
             csum_seed: 0,
+            backup,
+            never_used: Vec::new(),
+            backup_descs_verified: true,
         };
         fs.adopt_superblock();
-        fs.group_descs = fs.read_group_descs().await?;
+        fs.load_group_descs().await?;
         Ok(fs)
+    }
+
+    /// Read the descriptors. Those of a backup were last written when the
+    /// filesystem was made or resized, so what they say was never used may
+    /// have been since: as `ext2fs_open2` does, the UNINIT flags and
+    /// `itable_unused` are cleared, in memory, and the checksums follow (#68).
+    async fn load_group_descs(&mut self) -> Result<()> {
+        self.group_descs = self.read_group_descs().await?;
+        self.never_used = Vec::new();
+        self.backup_descs_verified = true;
+        if self.backup.is_none() || self.csum_scheme == GroupDescCsum::None {
+            return Ok(());
+        }
+        let ipg = self.superblock.inodes_per_group;
+        let mut descs = core::mem::take(&mut self.group_descs);
+        for (group, desc) in descs.iter_mut().enumerate() {
+            if desc.checksum != self.group_desc_csum(group as u32, desc) {
+                self.backup_descs_verified = false;
+            }
+            self.never_used.push(if desc.inode_uninit() {
+                ipg
+            } else {
+                desc.itable_unused.min(ipg)
+            });
+            desc.flags &= !(bg_flags::BLOCK_UNINIT | bg_flags::INODE_UNINIT);
+            desc.itable_unused = 0;
+            desc.checksum = self.group_desc_csum(group as u32, desc);
+        }
+        self.group_descs = descs;
+        Ok(())
+    }
+
+    /// The checksum `desc` should carry as group `group`'s descriptor.
+    pub(crate) fn group_desc_csum(&self, group: u32, desc: &GroupDesc) -> u16 {
+        let desc_size = self.superblock.desc_size() as usize;
+        let mut buf = vec![0u8; desc_size];
+        desc.encode_into(&mut buf, desc_size);
+        csum::group_desc_csum(
+            self.csum_scheme,
+            self.csum_seed,
+            &self.superblock.uuid,
+            group,
+            &buf,
+        )
     }
 
     /// The checksum scheme and seed, from the superblock now held.
@@ -123,57 +201,120 @@ impl<D: BlockDevice> Filesystem<D> {
         self.csum_seed = self.superblock.csum_seed();
     }
 
-    /// Read the primary superblock and the group descriptors again, from the
-    /// device.
+    /// Read the superblock and the group descriptors again, from the device:
+    /// the primary's, or for a filesystem opened from a backup, that backup's.
     ///
     /// For after something has rewritten them underneath this handle — a
     /// journal replay does, since the superblock and descriptor blocks are
     /// journalled metadata like any other. `e2fsck` closes and reopens the
-    /// filesystem at the same point.
+    /// filesystem at the same point, with the same superblock.
     pub async fn reload(&mut self) -> Result<()> {
-        let raw = self.read_superblock_raw().await?;
-        let superblock = Superblock::decode(&raw)?;
+        let superblock = match self.backup {
+            None => Superblock::decode(&self.read_superblock_raw().await?)?,
+            Some(block) => Self::read_backup_superblock(&self.device, block, self.block_size())
+                .await
+                .ok_or_else(|| no_backup(block))?,
+        };
         superblock.check_geometry(Some(self.device.size()))?;
         self.superblock = superblock;
         self.adopt_superblock();
-        self.group_descs = self.read_group_descs().await?;
-        Ok(())
+        self.load_group_descs().await
     }
 
-    /// Open using a superblock backup rather than the primary.
+    /// Open using a superblock backup rather than the primary, with the group
+    /// descriptors that follow that backup.
     ///
-    /// What `e2fsck -b` does when the primary is unreadable.
+    /// What `e2fsck -b` does when the primary is unreadable. The block size
+    /// is not known until a superblock is read, so every size a backup at
+    /// that block number could have is tried;
+    /// [`Self::open_with_backup_at`] takes it when it is known.
     pub async fn open_with_backup(device: D, backup_block: u64) -> Result<Self> {
-        // The block size is not known until a superblock is read, so try the
-        // sizes a backup could be at. A block is never smaller than the
-        // device's sector, so those sizes are not tried; each candidate is
-        // read as a whole block, the one unit every device accepts.
-        let sector = device.logical_sector_size();
-        for block_size in [1024u32, 2048, 4096, 8192, 16384, 32768, 65536] {
-            if block_size < sector {
-                continue;
-            }
-            let at = backup_block * block_size as u64;
-            if at + block_size as u64 > device.size() {
-                continue;
-            }
-            let mut buf = vec![0u8; block_size as usize];
-            if device.read_at(at, &mut buf).await.is_err() {
-                continue;
-            }
-            let Ok(sb) = Superblock::decode(&buf[..SUPERBLOCK_LEN]) else {
-                continue;
-            };
-            // Geometry first: the block size of a corrupt copy is not even
-            // computable (#41).
-            if sb.check_geometry(None).is_ok() && sb.block_size() == block_size {
-                return Self::with_superblock(device, sb).await;
+        for block_size in BLOCK_SIZES {
+            if let Some(sb) = Self::read_backup_superblock(&device, backup_block, block_size).await
+            {
+                return Self::with_superblock(device, sb, Some(backup_block)).await;
             }
         }
-        Err(Error::corrupt(
-            "superblock",
-            format!("no usable superblock backup at block {backup_block}"),
-        ))
+        Err(no_backup(backup_block))
+    }
+
+    /// [`Self::open_with_backup`] for one block size: `e2fsck -b BLOCK -B SIZE`.
+    pub async fn open_with_backup_at(
+        device: D,
+        backup_block: u64,
+        block_size: u32,
+    ) -> Result<Self> {
+        let sb = Self::read_backup_superblock(&device, backup_block, block_size)
+            .await
+            .ok_or_else(|| no_backup(backup_block))?;
+        Self::with_superblock(device, sb, Some(backup_block)).await
+    }
+
+    /// The superblock copy at `block`, if there is a usable one for blocks of
+    /// `block_size`. A block is never smaller than the device's sector, and
+    /// the copy is read as a whole block, the one unit every device accepts.
+    async fn read_backup_superblock(
+        device: &D,
+        block: u64,
+        block_size: u32,
+    ) -> Option<Superblock> {
+        if block == 0 || block_size < device.logical_sector_size() {
+            return None;
+        }
+        let at = block.checked_mul(block_size as u64)?;
+        if at.checked_add(block_size as u64)? > device.size() {
+            return None;
+        }
+        let mut buf = vec![0u8; block_size as usize];
+        device.read_at(at, &mut buf).await.ok()?;
+        let sb = Superblock::decode(&buf[..SUPERBLOCK_LEN]).ok()?;
+        // Geometry first: the block size of a corrupt copy is not even
+        // computable (#41).
+        (sb.check_geometry(None).is_ok() && sb.block_size() == block_size).then_some(sb)
+    }
+
+    /// The backup this filesystem was opened from, or took its superblock and
+    /// descriptors from since: its block number.
+    pub fn backup_block(&self) -> Option<u64> {
+        self.backup
+    }
+
+    /// Whether the descriptors read from a backup all carried the checksum
+    /// they should, before their stale fields were cleared.
+    pub(crate) fn backup_descs_verified(&self) -> bool {
+        self.backup_descs_verified
+    }
+
+    /// Inodes at the end of `group` that the backup's descriptor says were
+    /// never used. Its table there may never have been written (lazy
+    /// initialisation), or may hold inodes made since. 0 without a backup.
+    pub(crate) fn never_used(&self, group: u32) -> u32 {
+        self.never_used.get(group as usize).copied().unwrap_or(0)
+    }
+
+    /// Everything but the device, for [`Self::adopt`].
+    pub(crate) fn into_state(self) -> FsState {
+        FsState {
+            superblock: self.superblock,
+            group_descs: self.group_descs,
+            csum_scheme: self.csum_scheme,
+            csum_seed: self.csum_seed,
+            backup: self.backup,
+            never_used: self.never_used,
+            backup_descs_verified: self.backup_descs_verified,
+        }
+    }
+
+    /// Go on with the superblock and descriptors another handle on the same
+    /// device read. Writes nothing.
+    pub(crate) fn adopt(&mut self, state: FsState) {
+        self.superblock = state.superblock;
+        self.group_descs = state.group_descs;
+        self.csum_scheme = state.csum_scheme;
+        self.csum_seed = state.csum_seed;
+        self.backup = state.backup;
+        self.never_used = state.never_used;
+        self.backup_descs_verified = state.backup_descs_verified;
     }
 }
 
@@ -288,7 +429,7 @@ impl<D: BlockDevice> Filesystem<D> {
         let mut raw = vec![0u8; desc_blocks as usize * block_size];
 
         if old_desc_blocks > 0 {
-            let gdt_block = sb.first_data_block as u64 + 1;
+            let gdt_block = self.backup.unwrap_or(sb.first_data_block as u64) + 1;
             self.device
                 .read_at(
                     self.block_offset(gdt_block),
@@ -298,8 +439,12 @@ impl<D: BlockDevice> Filesystem<D> {
         }
         for meta in old_desc_blocks..desc_blocks {
             // The block lives in the meta group's first group, after that
-            // group's superblock copy if it has one.
-            let at = sb.descriptor_block_loc(meta);
+            // group's superblock copy if it has one; a backup open reads the
+            // copy in the second group.
+            let at = match self.backup {
+                None => sb.descriptor_block_loc(meta),
+                Some(backup) => sb.backup_descriptor_block_loc(meta, backup),
+            };
             let start = meta as usize * block_size;
             self.device
                 .read_at(self.block_offset(at), &mut raw[start..start + block_size])
@@ -416,8 +561,16 @@ impl<D: BlockDevice> Filesystem<D> {
     /// through unchanged.
     pub async fn flush_superblock(&self) -> Result<()> {
         let (block, offset, mut holder) = self.read_superblock_holder().await?;
-        self.superblock
-            .encode_into(&mut holder[offset..offset + SUPERBLOCK_LEN]);
+        let out = &mut holder[offset..offset + SUPERBLOCK_LEN];
+        if self.superblock.block_group_nr == 0 {
+            self.superblock.encode_into(out);
+        } else {
+            // Read from a backup, which names its own group; `ext2fs_flush2`
+            // writes the primary as group 0's.
+            let mut primary = self.superblock.clone();
+            primary.block_group_nr = 0;
+            primary.encode_into(out);
+        }
         self.device
             .write_at(self.block_offset(block), &holder)
             .await
@@ -1216,17 +1369,7 @@ impl<D: BlockDevice> Filesystem<D> {
         if self.csum_scheme == GroupDescCsum::None {
             return true;
         }
-        let desc_size = self.superblock.desc_size() as usize;
-        let mut buf = vec![0u8; desc_size];
-        desc.encode_into(&mut buf, desc_size);
-        desc.checksum
-            == csum::group_desc_csum(
-                self.csum_scheme,
-                self.csum_seed,
-                &self.superblock.uuid,
-                group,
-                &buf,
-            )
+        desc.checksum == self.group_desc_csum(group, desc)
     }
 
     /// Read a group's block bitmap.
@@ -1548,6 +1691,44 @@ mod tests {
         let fs = Filesystem::open_with_backup(dev, backup_block).await.unwrap();
         assert_eq!(fs.superblock().blocks_count, 65536);
         assert_eq!(fs.superblock().block_group_nr, 1);
+    }
+
+    /// #68: a backup open reads the descriptors after that backup, not the
+    /// primary table, and does not believe what they say was never used —
+    /// classic and meta_bg, where each descriptor block has a second copy.
+    #[tokio::test]
+    async fn a_backup_open_reads_the_backups_descriptors() {
+        for (features, first_meta_bg) in [("^meta_bg", None), ("meta_bg", None), ("meta_bg", Some(1))] {
+            let dev = small_groups(features, first_meta_bg, 256 * MIB).await;
+            let fs = Filesystem::open(&dev).await.unwrap();
+            let want = fs.group_descs().to_vec();
+            assert!(want.iter().any(|d| d.block_uninit() && d.itable_unused > 0));
+            // Every primary descriptor block zeroed.
+            let zero = vec![0u8; 1024];
+            for block in 0..fs.superblock().gdt_blocks() {
+                let at = fs.superblock().descriptor_block_loc(block);
+                fs.write_block(at, &zero).await.unwrap();
+            }
+            for group in [1, 3] {
+                let block = fs.group_first_block(group);
+                let mut backup = Filesystem::open_with_backup(&dev, block).await.unwrap();
+                assert_eq!(backup.backup_block(), Some(block));
+                assert!(backup.backup_descs_verified(), "{features} group {group}");
+                for round in ["open", "reload"] {
+                    for (g, (got, want)) in backup.group_descs().iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            (got.block_bitmap, got.inode_bitmap, got.inode_table),
+                            (want.block_bitmap, want.inode_bitmap, want.inode_table),
+                            "{features} {first_meta_bg:?}: {round} from group {group}: group {g}"
+                        );
+                        assert!(!got.block_uninit() && !got.inode_uninit());
+                        assert_eq!(got.itable_unused, 0);
+                        assert_eq!(got.checksum, backup.group_desc_csum(g as u32, got));
+                    }
+                    backup.reload().await.unwrap();
+                }
+            }
+        }
     }
 
     /// The whole device, for before-and-after comparisons.
@@ -2004,11 +2185,17 @@ mod tests {
 
             let err = Filesystem::open(&dev).await.err().unwrap_or_else(|| panic!("{what}: opened"));
             assert!(matches!(err, Error::Corrupt { .. }), "{what}: {err:?}");
-            let err = crate::fsck::check(&dev, &crate::fsck::FsckOptions::default())
+            let err = crate::fsck::check(&dev, &crate::fsck::FsckOptions::preen())
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("{what}: checked"));
             assert!(matches!(err, Error::Corrupt { .. }), "{what}: {err:?}");
+            // Any other check goes on from the backup (#86).
+            let report = crate::fsck::check(&dev, &crate::fsck::FsckOptions::default())
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(report.exit_code(), 4, "{what}");
+            assert_eq!(report.problems[0].code, "superblock-invalid", "{what}");
             // The synchronous reader shares the check.
             assert!(crate::read::Ext4::open(&SyncOver(&dev)).is_err(), "{what}: sync open");
         }

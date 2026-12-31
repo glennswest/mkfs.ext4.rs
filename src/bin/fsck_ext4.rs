@@ -8,8 +8,9 @@
 //! skipped unless `-f` is given, and `-y` alone does not force a check.
 //!
 //! The command line is `e2fsck`'s. `-n`, `-y`, `-p`/`-a`, `-f`, `-v`, `-t`
-//! and `-C fd` work. The flags of `e2fsck`'s this checker cannot honour —
-//! `-b -B -c -D -E -j -k -l -L -z` — are refused with exit 16 and say so;
+//! `-C fd` and `-b block` (with `-B size`) work. The flags of `e2fsck`'s this
+//! checker cannot honour — `-c -D -E -j -k -l -L -z`, and `-B` without `-b` —
+//! are refused with exit 16 and say so;
 //! none of them is ever accepted and ignored. Anything else is a usage error,
 //! also 16: never clap's 2, which to an `e2fsck` caller means "errors
 //! corrected, reboot".
@@ -67,6 +68,15 @@ struct Args {
     #[arg(short = 'C', value_name = "FD", allow_negative_numbers = true)]
     progress_fd: Option<i32>,
 
+    /// Use the superblock backup at this block, and the group descriptors
+    /// after it, in place of the primary's.
+    #[arg(short = 'b', value_name = "BLOCK")]
+    superblock: Option<u64>,
+
+    /// The block size `-b` counts in; without it every size is tried.
+    #[arg(short = 'B', value_name = "SIZE")]
+    blocksize: Option<u32>,
+
     // e2fsck's flags that change nothing here, accepted so scripts carry
     // over: -r (interactive repair, "what we do by default, anyway"), -d
     // (debugging output), -F (flush buffers first: every open here is
@@ -84,10 +94,6 @@ struct Args {
 
     // e2fsck's flags this checker cannot honour. Declared so they are refused
     // by name, with e2fsck's usage exit, rather than as unknown arguments.
-    #[arg(short = 'b', hide = true)]
-    superblock: Option<String>,
-    #[arg(short = 'B', hide = true)]
-    blocksize: Option<String>,
     #[arg(short = 'c', hide = true, action = clap::ArgAction::Count)]
     badblocks: u8,
     #[arg(short = 'D', hide = true)]
@@ -107,12 +113,19 @@ struct Args {
 }
 
 impl Args {
+    /// The backup superblock to use. Block 0 is e2fsck's "none given".
+    fn backup(&self) -> Option<u64> {
+        self.superblock.filter(|&block| block != 0)
+    }
+
     /// The first `e2fsck` flag given that this checker does not support, with
     /// what it would have done.
     fn unsupported(&self) -> Option<&'static str> {
         [
-            (self.superblock.is_some(), "-b (use a backup superblock)"),
-            (self.blocksize.is_some(), "-B (superblock block size)"),
+            (
+                self.blocksize.is_some() && self.backup().is_none(),
+                "-B (superblock block size) without -b",
+            ),
             (self.badblocks > 0, "-c (scan for bad blocks)"),
             (self.optimize_dirs, "-D (optimize directories)"),
             (self.extended.is_some(), "-E (extended options)"),
@@ -163,6 +176,13 @@ async fn run(args: &Args) -> i32 {
         return EXIT_ERROR;
     }
 
+    if let Some(size) = args.blocksize {
+        if !size.is_power_of_two() || !(1024..=65536).contains(&size) {
+            eprintln!("fsck.ext4: -B {size} is not a block size (1024 to 65536, a power of two)");
+            return EXIT_USAGE;
+        }
+    }
+
     #[cfg(target_os = "linux")]
     let opened = if args.yes || args.preen {
         FileDevice::open_exclusive(&args.device).await
@@ -190,7 +210,11 @@ async fn run(args: &Args) -> i32 {
         preen: args.preen,
     };
 
-    let report = match fsck::check(device, &options).await {
+    let checked = match args.backup() {
+        Some(block) => fsck::check_backup(device, block, args.blocksize, &options).await,
+        None => fsck::check(device, &options).await,
+    };
+    let report = match checked {
         Ok(r) => r,
         Err(e) => {
             eprintln!("fsck.ext4: {}: {e}", args.device);
