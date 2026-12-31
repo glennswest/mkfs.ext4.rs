@@ -64,6 +64,16 @@ to point at, not an open-ended guess about feature flags.
 
 ## Work plan
 
+- [ ] Issue #88 (P0, owner 2026-12-30, ahead of #86): with `resize_inode`
+      and no reserved descriptor blocks (under 16 MiB at 4 KiB) inode 7 was
+      empty, and the kernel growing it past 8 GiB called it corrupted. Inode 7
+      now gets its double indirect block whenever the feature is set. Released
+      alone as v5.1.2 from branch `release/5.1` (v5.1.1 plus this), as main is
+      6.0.0-breaking and unverified. Tests: `tests/resize_inode_e2fsprogs.rs`,
+      `format::tests::a_filesystem_with_no_reserved_descriptors_*`, VM
+      `grow_tiny` (1, 4, 16 MiB to 10 GiB online). Open: the build, the boot,
+      the tag, telling stormblock and stormpod.
+
 - [ ] Issue #86 (P1), with #68: `fsck -y` stamped a valid checksum onto a
       descriptor with impossible pointers, after which `e2fsck` no longer took
       the backup and lost every file. Plan, as `e2fsck`'s `main` does:
@@ -79,6 +89,8 @@ to point at, not an open-ended guess about feature flags.
          `-p` halts as before. With no such backup nothing is written.
       4. A primary superblock that does not open is taken from a backup too,
          and `-b BLOCK [-B SIZE]` names one.
+      **State 2026-12-30:** code complete on main (3c596da), never built: its
+      build was cancelled for #88. Next: one sc-build, one VM boot, close both.
       5. Tests: `fsck::tests` "#86", `tests/backup_e2fsprogs.rs` (the issue's
          recipe beside real `e2fsck`), a VM case with a mounted file.
 
