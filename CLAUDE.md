@@ -6,7 +6,8 @@ output by a comparison tool, with the e2fsprogs source consulted at the
 specific points where the two differ.
 
 - **Crate:** `mkfs-ext4` (lib `mkfs_ext4`)
-- **Version:** 5.1.1 — see `Cargo.toml` (single version location). Tag
+- **Version:** 5.1.2 — see `Cargo.toml` (single version location). Tag
+  `v5.1.2` carries the #88 fix on v5.1.1 (2026-12-30).
   `v5.1.1` carries the #43–#48 and #55 fixes (2026-11-29). Tag
   `v5.1.0` is the #41 / #42 review fixes (2026-11-21), `v5.0.0` the #40 MMP lease fix (2026-11-20), `v4.1.3` the #33 fix, `v4.1.2` the #25 fix (both 2026-11-07); `v4.1.1`
   is on 14d5af8 (#20).
