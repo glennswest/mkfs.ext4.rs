@@ -17,14 +17,14 @@
 #     --expect 'VERIFY PASS' --fail 'VERIFY FAIL' --timeout 900 \
 #     --url http://stormcentral.g8.lo
 #
-# Needs cargo, busybox, e2fsck, modinfo, mkfs.fat, mtools, sfdisk, gzip,
+# Needs cargo, busybox, e2fsck, resize2fs, modinfo, mkfs.fat, mtools, sfdisk, gzip,
 # python3 and an OVMF Shell.efi (edk2-ovmf). E2FSPROGS=DIR takes e2fsck
 # from a pinned build (tests/e2fsprogs/build.sh) instead of the host's (#28).
 set -euo pipefail
 OUT=${1:?usage: $0 OUT.img}
 HERE=$(cd "$(dirname "$0")" && pwd)
 need() { command -v "$1" >/dev/null || { echo "missing $1" >&2; exit 2; }; }
-for t in cargo busybox e2fsck modinfo mkfs.fat mcopy mmd sfdisk gzip python3 ldd; do need "$t"; done
+for t in cargo busybox e2fsck resize2fs modinfo mkfs.fat mcopy mmd sfdisk gzip python3 ldd; do need "$t"; done
 SHELL_EFI=${SHELL_EFI:-$(find /usr/share/edk2 -name 'Shell*.efi' 2>/dev/null | head -1)}
 [[ -n "$SHELL_EFI" ]] || { echo "no Shell.efi under /usr/share/edk2" >&2; exit 2; }
 KVER=$(uname -r)
@@ -49,6 +49,7 @@ cp "$(command -v busybox)" "$ROOT/bin/busybox"
 E2FSCK=$(command -v e2fsck)
 [[ -n "${E2FSPROGS:-}" ]] && E2FSCK=$E2FSPROGS/sbin/e2fsck
 cp -L "$E2FSCK" "$ROOT/sbin/e2fsck"
+cp -L "$(command -v resize2fs)" "$ROOT/sbin/resize2fs"
 
 # Every dynamic library (and the loader) the binaries need.
 for b in "$ROOT"/bin/* "$ROOT"/sbin/*; do
